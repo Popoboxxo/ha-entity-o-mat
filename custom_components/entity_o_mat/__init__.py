@@ -15,6 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 
 from .const import DOMAIN, SERVICE_PING
+from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ PLATFORMS: list[str] = []
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register domain-wide services (called once by Home Assistant)."""
     _register_services(hass)
+    await async_register_services(hass)
     return True
 
 

@@ -8,3 +8,112 @@ ping:
       default: true
       selector:
         boolean:
+
+snapshot:
+  name: Snapshot
+  description: >-
+    Read the short-term states and long-term statistics of one entity and pack
+    them into a deterministic snapshot.
+  fields:
+    entity_id:
+      name: Entity
+      description: Entity to snapshot, for example sensor.energy_meter.
+      required: true
+      selector:
+        entity:
+          multiple: false
+    start:
+      name: Window start
+      description: ISO-8601 start of the observation window (default 24 hours ago).
+      example: "2026-11-01T00:00:00Z"
+      selector:
+        text:
+    end:
+      name: Window end
+      description: ISO-8601 end of the observation window (default now).
+      example: "2026-11-02T00:00:00Z"
+      selector:
+        text:
+    statistic_id:
+      name: Statistic ID
+      description: Long-term statistics ID if it differs from the entity ID.
+      selector:
+        text:
+    dry_run:
+      name: Dry run
+      description: Build and report the snapshot without writing a blob.
+      default: true
+      selector:
+        boolean:
+
+restore:
+  name: Restore
+  description: >-
+    Load a snapshot and plan restoring it onto an entity. Phase 1 validates and
+    journals the plan; it does not write into the recorder yet.
+  fields:
+    snapshot_id:
+      name: Snapshot ID
+      description: Content hash returned by the snapshot action.
+      required: true
+      selector:
+        text:
+    entity_id:
+      name: Target entity
+      description: Target entity (defaults to the snapshot's own entity).
+      selector:
+        entity:
+          multiple: false
+    dry_run:
+      name: Dry run
+      description: Plan only, do not write a journal entry.
+      default: true
+      selector:
+        boolean:
+    confirm_write:
+      name: Confirm recorder write
+      description: >-
+        Explicit safety gate. A restore only writes into the recorder when this
+        is true and dry_run is false; the write is undoable via entity_o_mat.undo.
+      default: false
+      selector:
+        boolean:
+    change_reason:
+      name: Change reason
+      description: Reason recorded in the journal.
+      selector:
+        text:
+
+diff:
+  name: Diff
+  description: Compare two stored snapshots and report added, removed and changed rows.
+  fields:
+    snapshot_a:
+      name: Snapshot A
+      description: Content hash of the left snapshot.
+      required: true
+      selector:
+        text:
+    snapshot_b:
+      name: Snapshot B
+      description: Content hash of the right snapshot.
+      required: true
+      selector:
+        text:
+
+undo:
+  name: Undo restore
+  description: >-
+    Delete exactly the recorder rows created by a restore, using its receipt.
+    Without receipt_id the most recent restore is undone.
+  fields:
+    receipt_id:
+      name: Receipt ID
+      description: Receipt returned by the restore action (defaults to the latest).
+      selector:
+        text:
+    change_reason:
+      name: Change reason
+      description: Reason recorded in the journal.
+      selector:
+        text:

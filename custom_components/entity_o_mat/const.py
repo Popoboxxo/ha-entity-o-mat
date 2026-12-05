@@ -7,3 +7,7 @@ MANUFACTURER = "Popoboxxo"
 MODEL = "Entity-O-Mat"
 
 SERVICE_PING = "ping"
+SERVICE_SNAPSHOT = "snapshot"
+SERVICE_RESTORE = "restore"
+SERVICE_DIFF = "diff"
+SERVICE_UNDO = "undo"

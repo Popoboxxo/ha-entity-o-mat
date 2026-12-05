@@ -10,8 +10,36 @@ Historie (Kurzzeit-`states` und Langzeit-`statistics`).
 
 ## Status
 
-Konzeptphase mit lauffähigem HACS-Grundgerüst. Diskussionsgrundlage:
+HACS-Grundgerüst mit lauffähiger **Phase 1 (Engine + Services)** und einem
+**Phase-2-Seed** (Szenarien + Ground-Truth-Scanner). Zielplattform ist
+**Home Assistant 2026.11**. Diskussionsgrundlage:
 [`docs/architekturkonzept.md`](docs/architekturkonzept.md).
+
+Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
+
+| Modul | Inhalt |
+|---|---|
+| `snapshot.py` | Deterministisches Snapshot-Format v1 (tar.gz, SHA-256, Content-Addressing) |
+| `recorder_adapter.py` | Recorder-Zeilen → normalisiertes Modell; DB-Zugriff nur im Executor (I1) |
+| `simulator.py` | Deterministische synthetische Sensoren inkl. Spike/Dropout/Reset (Phase-1-Seed) |
+| `engine.py` | Plan → Dry-Run → Commit → Journal, `diff_snapshots`, Invariante I4 |
+| `storage.py` | Snapshot-Index + Append-only-JSONL-Journal in `.storage/entity_o_mat/` |
+| `services.py` | `entity_o_mat.snapshot` / `restore` / `diff` |
+| `scenario.py` | Szenario-YAML → Timelines + Ground Truth (Phase 2) |
+| `analysis.py` | Spike-/Dropout-/Reset-Scanner für den Ground-Truth-Vergleich |
+
+**Services**
+
+- `entity_o_mat.snapshot` — liest `states` + `statistics` über den Recorder,
+  baut den Snapshot und legt ihn (nur bei `dry_run: false`) als Blob + Index +
+  Journal-Eintrag ab.
+- `entity_o_mat.restore` — lädt einen Snapshot und plant die Wiederherstellung.
+  **Phase 1 schreibt noch nicht in den Recorder**: der Plan wird validiert,
+  optional journalisiert und meldet `recorder_written: false`. Der Schreibpfad
+  folgt, sobald er gegen die geteilte HA-Testinstanz verifiziert ist.
+- `entity_o_mat.diff` — vergleicht zwei gespeicherte Snapshots.
+
+Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 
 ## Installation (HACS)
 
@@ -20,7 +48,7 @@ Konzeptphase mit lauffähigem HACS-Grundgerüst. Diskussionsgrundlage:
 3. Integration „HA Entity-O-Mat" herunterladen und Home Assistant neu starten
 4. Einstellungen → Geräte & Dienste → Integration hinzufügen → „Entity-O-Mat"
 
-Minimale HA-Version: **2026.8.0** (siehe `hacs.json`).
+Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**.
 
 ## Struktur
 
@@ -29,18 +57,26 @@ custom_components/entity_o_mat/
 ├── __init__.py          # Setup/Unload, Domain-Services
 ├── const.py             # DOMAIN, Service-Keys
 ├── config_flow.py       # Single Config Entry (VERSION = 1)
+├── snapshot.py          # Snapshot-Format v1 (deterministisch, I4)
+├── recorder_adapter.py  # Recorder-Zeilen ↔ Timeline, 2026.11-Reader (I1)
+├── simulator.py         # Deterministische synthetische Entitäten
+├── engine.py            # Plan/Dry-Run/Commit/Journal, Diff
+├── storage.py           # Snapshot-Index + Journal
+├── services.py          # snapshot/restore/diff-Handler + Registrierung
+├── scenario.py          # Szenario-YAML + Ground Truth (Phase 2)
+├── analysis.py          # Spike-/Dropout-/Reset-Scanner (Phase 2)
 ├── strings.json         # Übersetzungs-Master
 ├── translations/en.json
 ├── services.yaml        # UI-Beschreibung der Services
 └── manifest.json
 tests/                   # HA-freie Unit-Tests (Fake-Package in conftest.py)
 docs/architekturkonzept.md
+docs/scenarios/          # Beispiel-Szenarien (firmware_spike, meter_reset)
 .meta-config/project.yaml
 .agent-meta/              # agent-meta v2.0.0-beta.9 (Git-Submodule, Tag gepinnt)
 ```
 
-Aktuell registriert die Integration einen `entity_o_mat.ping`-Service als
-Liveness-Check. Die eigentliche Engine folgt der Roadmap im Architekturkonzept.
+Neben den drei Engine-Services bleibt `entity_o_mat.ping` als Liveness-Check bestehen.
 
 ## Entwicklung
 
@@ -48,6 +84,15 @@ Liveness-Check. Die eigentliche Engine folgt der Roadmap im Architekturkonzept.
 # Unit-Tests (kein Home Assistant nötig)
 python3 -m pip install -r tests/requirements.txt
 python3 -m pytest tests/ -q
+
+# Recorder-ORM-Tests (HA-venv, echte 2026.11-Modelle)
+/home/hermes/ha-test/venv/bin/python -m pytest tests_ha -q
+
+# E2E gegen eine echte HA-2026.11-Instanz (Recorder, Restore, Undo)
+scripts/e2e/setup_instance.sh
+/home/hermes/ha-test/venv/bin/hass --config /home/hermes/ha-test/config \
+  --skip-pip --ignore-os-check
+/home/hermes/ha-test/venv/bin/python scripts/e2e/run_e2e.py
 
 # Lint
 uvx ruff@0.16.3 check .
@@ -59,6 +104,7 @@ python3 .agent-meta/scripts/sync.py --config .meta-config/project.yaml
 
 ## Dokumente
 
+- [`docs/adr/`](docs/adr/) — getroffene Entscheidungen (Kompression, Restore-Semantik, Simulator, Loom)
 - [`docs/architekturkonzept.md`](docs/architekturkonzept.md) — sortierte Gedanken,
   Machbarkeit, Kooperationspartner, Schichtarchitektur, die fünf Funktionssäulen,
   Snapshot-Format, Invarianten, Roadmap und den **Entity-Simulator**.

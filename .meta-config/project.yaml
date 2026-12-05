@@ -66,7 +66,8 @@ variables:
   TEST_COMMAND: pytest
   TEST_COMMANDS: |-
     pytest tests/
-    # E2E gegen geteilte HA-Testinstanz (Repo-agnostisch): /home/hermes/ha-test/README.md
+    # ORM-Tests gegen HA 2026.11 (HA-venv): pytest tests_ha
+    # E2E gegen geteilte HA-Testinstanz: scripts/e2e/README.md
     # Etikette: nur eigene Domain syncen, unique_ids stabil halten, keine Tokens committen.
   PROJECT_CONTEXT: |-
     HACS-Integration im Standard-Layout custom_components/entity_o_mat/. Konzept:

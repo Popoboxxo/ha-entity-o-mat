@@ -1,0 +1,154 @@
+"""Recorder writer against the real 2026.11 ORM schema (HA venv only).
+
+Skipped automatically in the HA-free test environment.  Run it with the E2E
+instance interpreter after installing pytest there:
+
+    /home/hermes/.local/bin/uv pip install --python /home/hermes/ha-test/venv/bin/python pytest
+    /home/hermes/ha-test/venv/bin/python -m pytest tests_ha -q
+"""
+
+from __future__ import annotations
+
+import contextlib
+
+import pytest
+
+pytest.importorskip("homeassistant")
+pytest.importorskip("sqlalchemy")
+
+from sqlalchemy import create_engine, func, select  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
+from sqlalchemy.pool import StaticPool  # noqa: E402
+
+from custom_components.entity_o_mat import recorder_writer  # noqa: E402
+from custom_components.entity_o_mat.recorder_writer import (  # noqa: E402
+    RestoreConflictError,
+    apply_snapshot,
+    undo_restore,
+)
+from custom_components.entity_o_mat.simulator import (  # noqa: E402
+    SensorSpec,
+    generate_sensor,
+)
+from custom_components.entity_o_mat.snapshot import (  # noqa: E402
+    Snapshot,
+    SnapshotMeta,
+    SnapshotStatisticsMeta,
+    StatisticsRecord,
+    Window,
+)
+
+WINDOW = Window("2026-11-01T00:00:00Z", "2026-11-01T06:00:00Z")
+
+
+class _States:
+    def __init__(self) -> None:
+        self.values: dict[str, tuple[str, dict]] = {}
+
+    def async_set(self, entity_id, state, attributes, **kwargs) -> None:
+        self.values[entity_id] = (state, dict(attributes))
+
+    def async_remove(self, entity_id) -> None:
+        self.values.pop(entity_id, None)
+
+
+class _Hass:
+    def __init__(self) -> None:
+        self.states = _States()
+
+
+@pytest.fixture()
+def session_factory(monkeypatch):
+    from homeassistant.components.recorder.db_schema import Base
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session = Session(engine)
+
+    @contextlib.contextmanager
+    def _scope(hass=None):
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+
+    monkeypatch.setattr(recorder_writer, "_session", _scope)
+    yield session
+    session.close()
+
+
+def _snapshot(entity_id: str = "sensor.source") -> Snapshot:
+    states = generate_sensor(
+        entity_id,
+        WINDOW,
+        seed=42,
+        interval_s=600,
+        spec=SensorSpec(base=120, daily_amplitude=60, noise_sigma=3),
+    )
+    return Snapshot(
+        meta=SnapshotMeta(entity_id=entity_id, unique_id="u1"),
+        window=WINDOW,
+        states=states,
+        statistics=(
+            StatisticsRecord("2026-11-01T00:00:00Z", mean=120.0, min=110.0, max=130.0),
+            StatisticsRecord("2026-11-01T01:00:00Z", mean=121.0, min=111.0, max=131.0),
+        ),
+        statistics_meta=(SnapshotStatisticsMeta(entity_id, "W", has_sum=False),),
+    )
+
+
+def test_apply_writes_rows_and_undo_removes_them(session_factory) -> None:
+    from homeassistant.components.recorder.db_schema import (
+        StateAttributes,
+        States,
+        StatesMeta,
+        Statistics,
+        StatisticsMeta,
+    )
+
+    hass = _Hass()
+    snapshot = _snapshot()
+    receipt = apply_snapshot(hass, snapshot, "sensor.copy")
+
+    session = session_factory
+    assert session.scalar(select(func.count()).select_from(States)) == len(snapshot.states)
+    assert session.scalar(select(func.count()).select_from(Statistics)) == 2
+    assert session.scalar(select(func.count()).select_from(StatisticsMeta)) == 1
+    assert receipt.states_meta_created is True
+    assert receipt.statistics_meta_created is True
+    # Same window again must be refused instead of silently merging.
+    with pytest.raises(RestoreConflictError):
+        apply_snapshot(hass, snapshot, "sensor.copy")
+
+    outcome = undo_restore(hass, receipt)
+    assert outcome.deleted_states == len(snapshot.states)
+    assert outcome.deleted_statistics == 2
+    assert outcome.removed_states_meta is True
+    assert outcome.removed_statistics_meta is True
+    assert session.scalar(select(func.count()).select_from(States)) == 0
+    assert session.scalar(select(func.count()).select_from(Statistics)) == 0
+    assert session.scalar(select(func.count()).select_from(StateAttributes)) == 0
+    assert session.scalar(select(func.count()).select_from(StatesMeta)) == 0
+    assert session.scalar(select(func.count()).select_from(StatisticsMeta)) == 0
+    assert "sensor.copy" not in hass.states.values
+
+
+def test_apply_reuses_existing_states_meta(session_factory) -> None:
+    from homeassistant.components.recorder.db_schema import StatesMeta
+
+    session = session_factory
+    session.add(StatesMeta(entity_id="sensor.existing"))
+    session.commit()
+
+    receipt = apply_snapshot(_Hass(), _snapshot(), "sensor.existing")
+    assert receipt.states_meta_created is False
+    assert receipt.states_meta_id is not None
+
+    undo_restore(_Hass(), receipt)
+    assert session.scalar(select(func.count()).select_from(StatesMeta)) == 1
