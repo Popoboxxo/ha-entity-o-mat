@@ -60,6 +60,7 @@ from .recorder_adapter import (
 )
 from .recorder_writer import (
     RestoreConflictError,
+    UndoResult,
     apply_replace,
     apply_snapshot,
     undo_restore,
@@ -140,6 +141,11 @@ def _plan_response(plan: Plan, result: CommitResult, *, stored: bool) -> dict[st
         "snapshot_id": result.journal.snapshot_hash,
         "snapshot_hash": result.journal.snapshot_hash,
         "counts": _counts(result.snapshot),
+        "window": result.snapshot.window.as_dict(),
+        "last_state": (result.snapshot.states[-1].ts if result.snapshot.states else None),
+        "last_statistics": (
+            result.snapshot.statistics[-1].ts if result.snapshot.statistics else None
+        ),
         "warnings": list(plan.warnings),
         "stored": stored,
         "journal": result.journal.as_dict(),
@@ -187,6 +193,17 @@ async def async_handle_snapshot(hass: Any, call: Any) -> dict[str, Any]:
         await hass.async_add_executor_job(index.add, entry)
         await hass.async_add_executor_job(FileJournal(_storage_dir(hass)).append, result.journal)
 
+    _progress(
+        hass,
+        {
+            "phase": "done",
+            "action": plan.action,
+            "entity_id": plan.entity_id,
+            "dry_run": plan.dry_run,
+            "snapshot_hash": result.journal.snapshot_hash,
+            "stored": stored,
+        },
+    )
     return _plan_response(plan, result, stored=stored)
 
 
@@ -234,6 +251,11 @@ async def async_handle_restore(hass: Any, call: Any) -> dict[str, Any]:
         receipt = await recorder_executor(hass)(
             apply_snapshot, hass, plan.expected, plan.entity_id, same_entity
         )
+        if same_entity:
+            receipt = replace(
+                receipt,
+                restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
+            )
     except RestoreConflictError as err:
         raise _validation_error(str(err)) from err
 
@@ -272,7 +294,38 @@ async def async_handle_undo(hass: Any, call: Any) -> dict[str, Any]:
             + (f" for {receipt_id!r}" if receipt_id else " (run a restore first)")
         )
 
+    # Let the recorder commit a pending live state before rows/metadata vanish;
+    # otherwise its queue can insert into a deleted states_meta row.
+    try:
+        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+
+        await get_instance(hass).async_block_till_done()
+    except Exception:  # pragma: no cover - recorder may be absent in tests
+        pass
+
     outcome = await recorder_executor(hass)(undo_restore, hass, receipt)
+
+    # Registry and state machine live on the event loop, never in the DB worker.
+    removed_registry = False
+    if receipt.registry_created and receipt.registry_entity_id:
+        removed_registry = remove_registry_entry(hass, receipt.registry_entity_id)
+    if receipt.restored_state or removed_registry:
+        try:
+            hass.states.async_remove(receipt.entity_id)
+        except Exception:  # pragma: no cover - HA runtime only
+            pass
+    outcome = UndoResult(
+        receipt_id=outcome.receipt_id,
+        deleted_states=outcome.deleted_states,
+        deleted_attributes=outcome.deleted_attributes,
+        deleted_statistics=outcome.deleted_statistics,
+        removed_states_meta=outcome.removed_states_meta,
+        removed_statistics_meta=outcome.removed_statistics_meta,
+        restored_states=getattr(outcome, "restored_states", 0),
+        restored_statistics=getattr(outcome, "restored_statistics", 0),
+        removed_registry_entry=removed_registry,
+    )
+
     # Row counts only: the metadata flags describe cleanup, not the undo's
     # substance, and used to be reported as "removed" on a repeated call.
     if (
@@ -337,6 +390,22 @@ async def _load_live_snapshot(
     return timeline_to_snapshot(timeline, window, meta=read_entity_meta(hass, entity_id))
 
 
+def _mirror_state(hass: Any, snapshot: Snapshot, target: str) -> bool:
+    """Set the live state on the event loop (never from the DB executor)."""
+    if snapshot.restore_state is None:
+        return False
+    try:
+        hass.states.async_set(
+            target,
+            snapshot.restore_state.state,
+            dict(snapshot.restore_state.attributes),
+            force_update=True,
+        )
+        return True
+    except Exception:  # pragma: no cover - HA runtime only
+        return False
+
+
 async def _finish_mutation(
     hass: Any,
     plan: Plan,
@@ -364,6 +433,16 @@ async def _finish_mutation(
     if extra:
         response.update(extra)
     response["journal"] = entry.as_dict()
+    _progress(
+        hass,
+        {
+            "phase": "done",
+            "action": plan.action,
+            "entity_id": plan.entity_id,
+            "dry_run": plan.dry_run,
+            "snapshot_hash": entry.snapshot_hash,
+        },
+    )
     return response
 
 
@@ -424,6 +503,10 @@ async def async_handle_splice(hass: Any, call: Any) -> dict[str, Any]:
             receipt = await recorder_executor(hass)(
                 apply_replace, hass, plan.expected, plan.entity_id, True
             )
+            receipt = replace(
+                receipt,
+                restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
+            )
         except RestoreConflictError as err:
             raise _validation_error(str(err)) from err
     return await _finish_mutation(hass, plan, receipt=receipt, extra=extra)
@@ -472,6 +555,10 @@ async def async_handle_sanitize(hass: Any, call: Any) -> dict[str, Any]:
     if not dry_run and confirm_write:
         receipt = await recorder_executor(hass)(
             apply_replace, hass, plan.expected, plan.entity_id, True
+        )
+        receipt = replace(
+            receipt,
+            restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
         )
     return await _finish_mutation(hass, plan, receipt=receipt, extra=extra)
 
@@ -548,6 +635,7 @@ async def async_handle_clone(hass: Any, call: Any) -> dict[str, Any]:
         receipt,
         registry_entity_id=created_entity_id,
         registry_created=True,
+        restored_state=_mirror_state(hass, cloned, created_entity_id),
     )
     extra["identity"] = CloneIdentity(
         entity_id=created_entity_id,
@@ -620,6 +708,15 @@ def _scenario_from_call(hass: Any, data: dict[str, Any]) -> Any:
     if data.get("scenario_file"):
         return load_scenario_file(hass, str(data["scenario_file"]))
     raise _validation_error("simulate start needs a scenario mapping, preset or scenario_file")
+
+
+def _progress(hass: Any, payload: dict[str, Any]) -> None:
+    try:
+        from .ws_api import emit_progress  # noqa: PLC0415
+
+        emit_progress(hass, payload)
+    except Exception:  # pragma: no cover - panel is optional
+        pass
 
 
 def _validation_error(message: str) -> Exception:

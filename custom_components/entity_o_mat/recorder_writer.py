@@ -344,7 +344,7 @@ def apply_snapshot(
         states_meta_id = states_meta.metadata_id
         statistics_meta_id = None if statistics_meta is None else statistics_meta.id
 
-    restored_state, warnings = _mirror_state(hass, snapshot, target, restore_state)
+    # The state machine is only touched on the event loop by the service layer.
     return RestoreReceipt(
         receipt_id=_make_receipt_id(target, snapshot_hash_of(snapshot)),
         entity_id=target,
@@ -358,8 +358,7 @@ def apply_snapshot(
         states_meta_created=states_meta_created,
         statistics_meta_id=statistics_meta_id,
         statistics_meta_created=statistics_meta_created,
-        restored_state=restored_state,
-        warnings=tuple(warnings),
+        restored_state=False,
     )
 
 
@@ -494,7 +493,6 @@ def apply_replace(
         states_meta_id = states_meta.metadata_id
         statistics_meta_id = None if statistics_meta is None else statistics_meta.id
 
-    restored_state, warnings = _mirror_state(hass, desired, target, restore_state)
     return RestoreReceipt(
         receipt_id=_make_receipt_id(target, snapshot_hash_of(desired)),
         entity_id=target,
@@ -508,33 +506,10 @@ def apply_replace(
         states_meta_created=states_meta_created,
         statistics_meta_id=statistics_meta_id,
         statistics_meta_created=statistics_meta_created,
-        restored_state=restored_state,
+        restored_state=False,
         removed_states=tuple(removed_states),
         removed_statistics=tuple(removed_statistics),
-        warnings=tuple(warnings),
     )
-
-
-def _mirror_state(
-    hass: Any, snapshot: Snapshot, target: str, restore_state: bool
-) -> tuple[bool, list[str]]:
-    warnings: list[str] = []
-    if not restore_state:
-        return False, warnings
-    if snapshot.restore_state is None:
-        warnings.append("snapshot has no restore state; state machine untouched")
-        return False, warnings
-    try:
-        hass.states.async_set(
-            target,
-            snapshot.restore_state.state,
-            dict(snapshot.restore_state.attributes),
-            force_update=True,
-        )
-        return True, warnings
-    except Exception as err:  # pragma: no cover - HA runtime only
-        warnings.append(f"could not set state machine value: {err}")
-        return False, warnings
 
 
 def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
@@ -556,6 +531,19 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
         )
 
         states_meta_id = receipt.states_meta_id
+
+        if receipt.registry_created and states_meta_id is not None:
+            # A clone is a brand-new entity: undo means purge, including a live
+            # state row the recorder may have written after the receipt.
+            result = session.execute(delete(States).where(States.metadata_id == states_meta_id))
+            deleted_states += result.rowcount or 0
+            result = session.execute(
+                delete(StatesMeta).where(StatesMeta.metadata_id == states_meta_id)
+            )
+            deleted_states += 0
+            states_meta_removed_by_purge = (result.rowcount or 0) > 0
+        else:
+            states_meta_removed_by_purge = False
         statistics_meta_id = receipt.statistics_meta_id
 
         if receipt.removed_statistics and statistics_meta_id is None:
@@ -571,8 +559,8 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
                 session, statistics_meta_id, receipt.removed_statistics
             )
 
-        removed_states_meta = False
-        if receipt.states_meta_created and states_meta_id is not None:
+        removed_states_meta = states_meta_removed_by_purge
+        if not removed_states_meta and receipt.states_meta_created and states_meta_id is not None:
             references = session.execute(
                 select(func.count()).select_from(States).where(States.metadata_id == states_meta_id)
             ).scalar_one()
@@ -583,7 +571,11 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
                 removed_states_meta = (result.rowcount or 0) > 0
 
         removed_statistics_meta = False
-        if receipt.statistics_meta_created and statistics_meta_id is not None:
+        if (
+            not receipt.registry_created
+            and receipt.statistics_meta_created
+            and statistics_meta_id is not None
+        ):
             references = session.execute(
                 select(func.count())
                 .select_from(Statistics)
@@ -596,14 +588,6 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
                 removed_statistics_meta = (result.rowcount or 0) > 0
 
     removed_registry_entry = False
-    if receipt.registry_created and receipt.registry_entity_id is not None:
-        removed_registry_entry = _remove_registry_entry(hass, receipt.registry_entity_id)
-
-    if receipt.restored_state or receipt.registry_created:
-        try:
-            hass.states.async_remove(receipt.entity_id)
-        except Exception:  # pragma: no cover - HA runtime only
-            pass
 
     return UndoResult(
         receipt_id=receipt.receipt_id,
@@ -695,19 +679,6 @@ def _reinsert_statistics(
         session.flush()
         count += 1
     return count
-
-
-def _remove_registry_entry(hass: Any, entity_id: str) -> bool:
-    try:
-        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
-
-        registry = er.async_get(hass)
-        if registry.async_get(entity_id) is None:
-            return False
-        registry.async_remove(entity_id)
-        return True
-    except Exception:  # pragma: no cover - HA runtime only
-        return False
 
 
 def snapshot_hash_of(snapshot: Snapshot) -> str:

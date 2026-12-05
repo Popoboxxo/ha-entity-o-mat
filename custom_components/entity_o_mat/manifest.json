@@ -1,10 +1,10 @@
 {
   "domain": "entity_o_mat",
   "name": "HA Entity-O-Mat",
-  "after_dependencies": ["recorder"],
+  "after_dependencies": ["recorder", "frontend", "panel_custom"],
   "codeowners": ["@Popoboxxo"],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["http", "websocket_api"],
   "documentation": "https://github.com/Popoboxxo/ha-entity-o-mat",
   "integration_type": "service",
   "iot_class": "calculated",

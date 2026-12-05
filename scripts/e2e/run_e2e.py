@@ -85,6 +85,41 @@ class Harness:
             return result.get("service_response", result)
         return result
 
+    async def ws_call(self, msg_type: str, **payload: Any) -> Any:
+        ws_url = (
+            self.base_url.replace("https://", "wss://").replace("http://", "ws://")
+            + "/api/websocket"
+        )
+        # A dedicated session keeps the WS independent from the long-lived REST
+        # session used for the rest of the run.
+        async with aiohttp.ClientSession() as ws_session:
+            return await self._ws_call(ws_session, ws_url, msg_type, payload)
+
+    async def _ws_call(
+        self,
+        session: aiohttp.ClientSession,
+        ws_url: str,
+        msg_type: str,
+        payload: dict[str, Any],
+    ) -> Any:
+        async with session.ws_connect(ws_url) as ws:
+            hello = await ws.receive_json()
+            if hello.get("type") != "auth_required":
+                raise E2EFailure(f"unexpected WS hello: {hello}")
+            await ws.send_json({"type": "auth", "access_token": self.token})
+            auth = await ws.receive_json()
+            if auth.get("type") != "auth_ok":
+                raise E2EFailure(f"WS auth failed: {auth}")
+            await ws.send_json({"id": 1, "type": msg_type, **payload})
+            result = await ws.receive_json()
+            if not result.get("success"):
+                raise E2EFailure(f"WS {msg_type} failed: {result}")
+            return result.get("result")
+
+    async def asset_status(self, path: str) -> int:
+        async with self.session.get(self.base_url + path, headers=self.headers) as resp:
+            return resp.status
+
     async def state(self, entity_id: str) -> dict[str, Any] | None:
         try:
             return await self.get(f"/api/states/{entity_id}")
@@ -345,7 +380,7 @@ async def wait_for_statistics(
 
 async def run(args: argparse.Namespace) -> None:
     token_file = Path(args.token_file)
-    timeout = aiohttp.ClientTimeout(total=120)
+    timeout = aiohttp.ClientTimeout(total=300)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         harness = Harness(session, args.base_url, token="")
         await harness.wait_ready()
@@ -503,7 +538,218 @@ async def run(args: argparse.Namespace) -> None:
             raise E2EFailure(f"undo left states behind: {after['counts']}")
         print("undo verified: target window is empty", flush=True)
 
-    print("\nE2E PASS")
+        print("websocket + panel asset", flush=True)
+        snapshots = await harness.ws_call("entity_o_mat/list_snapshots")
+        if not any(item["snapshot_id"] == snapshot_id for item in snapshots):
+            raise E2EFailure("snapshot missing from entity_o_mat/list_snapshots")
+        preview = await harness.ws_call(
+            "entity_o_mat/preview",
+            action="analyze",
+            data={"entity_id": SOURCE_ENTITY},
+        )
+        if preview.get("state_count", 0) == 0:
+            raise E2EFailure(f"WS analyze preview empty: {preview}")
+        asset = await harness.asset_status("/entity_o_mat_static/eom-panel.js")
+        if asset != 200:
+            raise E2EFailure(f"panel asset not served: HTTP {asset}")
+        print(f"  {len(snapshots)} snapshots, analyze states={preview['state_count']}", flush=True)
+
+        print("clone into a fresh entity", flush=True)
+        clone_entity = "sensor.power_a_clone"
+        await harness.call("e2e_driver", "clear_entity", {"entity_id": clone_entity})
+        cloned = await harness.call(
+            "entity_o_mat",
+            "clone",
+            {
+                "snapshot_id": snapshot_id,
+                "entity_id": clone_entity,
+                "dry_run": False,
+                "confirm_write": True,
+                "change_reason": "e2e clone",
+            },
+            response=True,
+        )
+        if not cloned.get("recorder_written"):
+            raise E2EFailure(f"clone did not write: {cloned}")
+        clone_snapshot = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": clone_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        clone_diff = await harness.call(
+            "entity_o_mat",
+            "diff",
+            {"snapshot_a": snapshot_id, "snapshot_b": clone_snapshot["snapshot_id"]},
+            response=True,
+        )
+        if not clone_diff.get("identical"):
+            raise E2EFailure(f"clone differs from source: {clone_diff}")
+        cloned_undo = await harness.call(
+            "entity_o_mat", "undo", {"receipt_id": cloned["receipt_id"]}, response=True
+        )
+        if not cloned_undo.get("removed_registry_entry"):
+            raise E2EFailure(f"clone undo left the registry entry: {cloned_undo}")
+        left = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": clone_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        if left["counts"]["states"] != 0:
+            raise E2EFailure(f"clone undo left rows: {left['counts']}")
+        print("  clone identical, registry removed by undo", flush=True)
+
+        print("splice into a new entity", flush=True)
+        splice_entity = "sensor.power_a_splice"
+        await harness.call("e2e_driver", "clear_entity", {"entity_id": splice_entity})
+        spliced = await harness.call(
+            "entity_o_mat",
+            "splice",
+            {
+                "snapshot_id": snapshot_id,
+                "entity_id": splice_entity,
+                "strategy": "gap_fill",
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+                "confirm_write": True,
+            },
+            response=True,
+        )
+        if not spliced.get("recorder_written") or spliced.get("added_states", 0) == 0:
+            raise E2EFailure(f"splice wrote nothing: {spliced}")
+        splice_snapshot = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": splice_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        splice_diff = await harness.call(
+            "entity_o_mat",
+            "diff",
+            {"snapshot_a": snapshot_id, "snapshot_b": splice_snapshot["snapshot_id"]},
+            response=True,
+        )
+        if not splice_diff.get("identical"):
+            raise E2EFailure(f"splice result differs: {splice_diff}")
+        print(f"  spliced {spliced['added_states']} states", flush=True)
+
+        print("sanitize scales the spliced timeline", flush=True)
+        sanitized = await harness.call(
+            "entity_o_mat",
+            "sanitize",
+            {
+                "entity_id": splice_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "scale": 2.0,
+                "dry_run": False,
+                "confirm_write": True,
+            },
+            response=True,
+        )
+        if not sanitized.get("recorder_written") or sanitized.get("scaled_states", 0) == 0:
+            raise E2EFailure(f"sanitize scaled nothing: {sanitized}")
+        await harness.call(
+            "entity_o_mat", "undo", {"receipt_id": sanitized["receipt_id"]}, response=True
+        )
+        restored = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": splice_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        if restored["counts"]["states"] != splice_snapshot["counts"]["states"]:
+            raise E2EFailure(f"sanitize undo did not restore the timeline: {restored['counts']}")
+        await harness.call(
+            "entity_o_mat", "undo", {"receipt_id": spliced["receipt_id"]}, response=True
+        )
+        print("  scaled and restored by undo", flush=True)
+
+        print("simulate firmware_spike", flush=True)
+        run = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {
+                "action": "start",
+                "preset": "firmware_spike",
+                "seed": 42,
+                "dry_run": False,
+                "confirm_write": True,
+            },
+            response=True,
+        )
+        if not run.get("recorder_written") or not run.get("entity_ids"):
+            raise E2EFailure(f"simulate did not start: {run}")
+        sim_entity = run["entity_ids"][0]
+        analyzed = await harness.call(
+            "entity_o_mat",
+            "analyze",
+            {
+                "entity_id": sim_entity,
+                "start": run["window_start"],
+                "end": run["window_end"],
+            },
+            response=True,
+        )
+        if not any(event["kind"] == "spike" for event in analyzed["detected_events"]):
+            raise E2EFailure(f"scanner did not find the injected spike: {analyzed}")
+        compared = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {"action": "compare", "run_id": run["run_id"]},
+            response=True,
+        )
+        if compared.get("hit_rate") != 1.0:
+            raise E2EFailure(f"ground truth mismatch: {compared}")
+        stopped = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {"action": "stop", "run_id": run["run_id"]},
+            response=True,
+        )
+        if stopped.get("removed_states", 0) == 0:
+            raise E2EFailure(f"simulate stop removed nothing: {stopped}")
+        empty = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": sim_entity,
+                "start": run["window_start"],
+                "end": run["window_end"],
+                "dry_run": False,
+            },
+            response=True,
+        )
+        if empty["counts"]["states"] != 0:
+            raise E2EFailure(f"simulate stop left rows: {empty['counts']}")
+        print(
+            f"  spike found, hit_rate=1.0, cleanup ok ({stopped['removed_states']} rows)",
+            flush=True,
+        )
+
+        print("\nE2E PASS")
 
 
 def main() -> None:

@@ -87,10 +87,18 @@ async def async_setup(hass: Any, config: dict) -> bool:
 
     async def clear_entity(call: Any) -> None:
         from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
 
-        await get_instance(hass).async_add_executor_job(
-            _clear_entity_sync, str(call.data["entity_id"])
-        )
+        entity_id = str(call.data["entity_id"])
+        registry = er.async_get(hass)
+        if registry.async_get(entity_id) is not None:
+            registry.async_remove(entity_id)
+        try:
+            hass.states.async_remove(entity_id)
+        except Exception:  # pragma: no cover - defensive
+            pass
+        await get_instance(hass).async_block_till_done()
+        await get_instance(hass).async_add_executor_job(_clear_entity_sync, entity_id)
 
     hass.services.async_register(DOMAIN, "import_statistics", import_statistics)
     hass.services.async_register(DOMAIN, "clear_entity", clear_entity)

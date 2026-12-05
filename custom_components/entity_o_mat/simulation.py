@@ -298,6 +298,13 @@ async def async_start(
             await recorder_executor(hass)(
                 apply_snapshot, hass, snapshot, created_entity, write_state
             )
+            if write_state and snapshot.restore_state is not None:
+                hass.states.async_set(
+                    created_entity,
+                    snapshot.restore_state.state,
+                    dict(snapshot.restore_state.attributes),
+                    force_update=True,
+                )
     except Exception:
         for entity_id in created:
             from .clone import remove_registry_entry  # noqa: PLC0415
@@ -319,6 +326,15 @@ async def async_stop(hass: Any, run_id: str) -> dict[str, Any]:
         raise KeyError(f"unknown simulation run {run_id!r}")
 
     from .clone import remove_registry_entry  # noqa: PLC0415
+
+    # Let the recorder commit any state-machine writes from the start before
+    # deleting rows out from under its queue.
+    try:
+        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+
+        await get_instance(hass).async_block_till_done()
+    except Exception:  # pragma: no cover - recorder may be absent in tests
+        pass
 
     removed_states = removed_statistics = 0
     removed_registry = 0

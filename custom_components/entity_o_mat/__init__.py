@@ -24,10 +24,30 @@ PLATFORMS: list[str] = []
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Register domain-wide services (called once by Home Assistant)."""
+    """Register domain-wide services, WebSocket commands and the panel."""
     _register_services(hass)
     await async_register_services(hass)
+    _register_ws_api(hass)
+    _register_panel(hass)
     return True
+
+
+def _register_ws_api(hass: HomeAssistant) -> None:
+    try:
+        from .ws_api import async_register as register_ws_api
+
+        register_ws_api(hass)
+    except Exception as err:  # pragma: no cover - HA runtime only
+        _LOGGER.warning("Entity-O-Mat WebSocket API unavailable: %s", err)
+
+
+def _register_panel(hass: HomeAssistant) -> None:
+    try:
+        from .panel import async_register_panel
+
+        hass.async_create_task(async_register_panel(hass), "entity_o_mat panel registration")
+    except Exception as err:  # pragma: no cover - frontend may be absent
+        _LOGGER.warning("Entity-O-Mat panel unavailable: %s", err)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
