@@ -31,6 +31,7 @@ RESTORE_STATE = "restore_state.json"
 STATES = "states.jsonl"
 ATTRIBUTES = "attributes.json"
 STATISTICS = "statistics.jsonl"
+SHORT_TERM = "statistics_short_term.jsonl"
 STATISTICS_META = "statistics_meta.json"
 CHECKSUMS = "checksums.sha256"
 
@@ -40,6 +41,7 @@ _DATA_FILES = (
     STATES,
     ATTRIBUTES,
     STATISTICS,
+    SHORT_TERM,
     STATISTICS_META,
 )
 
@@ -146,8 +148,23 @@ class SnapshotMeta:
     area_id: str | None = None
     unit_of_measurement: str | None = None
     device_class: str | None = None
+    state_class: str | None = None
+    original_name: str | None = None
+    icon: str | None = None
+    device_id: str | None = None
+    entity_category: str | None = None
+    disabled_by: str | None = None
+    hidden_by: str | None = None
+    platform: str | None = None
+    config_entry_id: str | None = None
+    labels: tuple[str, ...] = ()
+    capabilities: dict[str, Any] = field(default_factory=dict)
 
-    def as_dict(self) -> dict[str, str | None]:
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "labels", tuple(self.labels or ()))
+        object.__setattr__(self, "capabilities", dict(self.capabilities or {}))
+
+    def as_dict(self) -> dict[str, Any]:
         return {
             "entity_id": self.entity_id,
             "unique_id": self.unique_id,
@@ -155,6 +172,17 @@ class SnapshotMeta:
             "area_id": self.area_id,
             "unit_of_measurement": self.unit_of_measurement,
             "device_class": self.device_class,
+            "state_class": self.state_class,
+            "original_name": self.original_name,
+            "icon": self.icon,
+            "device_id": self.device_id,
+            "entity_category": self.entity_category,
+            "disabled_by": self.disabled_by,
+            "hidden_by": self.hidden_by,
+            "platform": self.platform,
+            "config_entry_id": self.config_entry_id,
+            "labels": list(self.labels),
+            "capabilities": dict(self.capabilities),
         }
 
 
@@ -184,6 +212,7 @@ class Snapshot:
     window: Window
     states: tuple[StateRecord, ...] = ()
     statistics: tuple[StatisticsRecord, ...] = ()
+    short_term: tuple[StatisticsRecord, ...] = ()
     statistics_meta: tuple[SnapshotStatisticsMeta, ...] = ()
     restore_state: StateRecord | None = None
 
@@ -197,6 +226,11 @@ class Snapshot:
             self,
             "statistics",
             tuple(sorted(self.statistics, key=lambda item: item.ts)),
+        )
+        object.__setattr__(
+            self,
+            "short_term",
+            tuple(sorted(self.short_term, key=lambda item: item.ts)),
         )
         object.__setattr__(
             self,
@@ -240,6 +274,7 @@ def dump_snapshot(snapshot: Snapshot) -> bytes:
     attributes: dict[str, Any] = {}
     _, states_body = _states_jsonl(snapshot.states, attributes)
     statistics_body = _statistics_jsonl(snapshot.statistics)
+    short_term_body = _statistics_jsonl(snapshot.short_term)
 
     files: dict[str, bytes] = {
         META: _pretty_json(snapshot.meta.as_dict()),
@@ -255,6 +290,7 @@ def dump_snapshot(snapshot: Snapshot) -> bytes:
         STATES: states_body,
         ATTRIBUTES: _pretty_json(attributes),
         STATISTICS: statistics_body,
+        SHORT_TERM: short_term_body,
         STATISTICS_META: _pretty_json([entry.as_dict() for entry in snapshot.statistics_meta]),
     }
 
@@ -270,6 +306,7 @@ def dump_snapshot(snapshot: Snapshot) -> bytes:
         "counts": {
             "states": len(snapshot.states),
             "statistics": len(snapshot.statistics),
+            "short_term": len(snapshot.short_term),
             "attributes": len(attributes),
             "statistics_meta": len(snapshot.statistics_meta),
         },
@@ -354,6 +391,18 @@ def load_snapshot(payload: bytes, *, verify: bool = True) -> Snapshot:
         )
         for row in _jsonl(files[STATISTICS])
     )
+    short_term = tuple(
+        StatisticsRecord(
+            ts=row["ts"],
+            mean=row.get("mean"),
+            min=row.get("min"),
+            max=row.get("max"),
+            state=row.get("state"),
+            sum=row.get("sum"),
+            mean_weight=row.get("mean_weight"),
+        )
+        for row in _jsonl(files[SHORT_TERM])
+    )
     statistics_meta = tuple(
         SnapshotStatisticsMeta(**entry)
         for entry in json.loads(files[STATISTICS_META].decode("utf-8"))
@@ -378,6 +427,7 @@ def load_snapshot(payload: bytes, *, verify: bool = True) -> Snapshot:
         window=window,
         states=states,
         statistics=statistics,
+        short_term=short_term,
         statistics_meta=statistics_meta,
         restore_state=restore_state,
     )

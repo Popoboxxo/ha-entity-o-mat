@@ -238,6 +238,23 @@ def analyze_snapshot(snapshot: Any, *, gap_factor: float = 3.0) -> dict[str, Any
     detected = scan_states(snapshot.entity_id, records)
     unavailable = sum(1 for record in records if record.state in _UNAVAILABLE)
 
+    negative_sum_deltas: list[str] = []
+    previous_sum: float | None = None
+    for row in statistics_rows:
+        if row.sum is not None:
+            if previous_sum is not None and row.sum < previous_sum:
+                negative_sum_deltas.append(row.ts)
+            previous_sum = row.sum
+
+    expected_unit = snapshot.meta.unit_of_measurement
+    unit_conflicts = [
+        entry.statistic_id
+        for entry in snapshot.statistics_meta
+        if expected_unit
+        and entry.unit_of_measurement
+        and entry.unit_of_measurement != expected_unit
+    ]
+
     attributes_bytes = sum(len(str(record.attributes)) for record in records)
     state_bytes = sum(len(record.state) + 80 for record in records)
     statistics_bytes = len(statistics_rows) * 90
@@ -247,6 +264,7 @@ def analyze_snapshot(snapshot: Any, *, gap_factor: float = 3.0) -> dict[str, Any
         "window": snapshot.window.as_dict(),
         "state_count": len(records),
         "statistics_count": len(statistics_rows),
+        "short_term_count": len(snapshot.short_term),
         "first_state": records[0].ts if records else None,
         "last_state": records[-1].ts if records else None,
         "first_statistics": statistics_rows[0].ts if statistics_rows else None,
@@ -255,6 +273,12 @@ def analyze_snapshot(snapshot: Any, *, gap_factor: float = 3.0) -> dict[str, Any
         "median_state_interval_s": median_spacing,
         "state_gaps": gaps,
         "statistics_gaps": statistics_gaps,
+        "negative_sum_deltas": negative_sum_deltas,
+        "unit_conflicts": unit_conflicts,
+        "orphan_statistics_meta": bool(
+            snapshot.statistics_meta and not statistics_rows and not snapshot.short_term
+        ),
+        "state_class": snapshot.meta.state_class,
         "detected_events": events_as_dicts(detected),
         "estimated_bytes": state_bytes + attributes_bytes + statistics_bytes,
         "statistics_meta": [entry.as_dict() for entry in snapshot.statistics_meta],

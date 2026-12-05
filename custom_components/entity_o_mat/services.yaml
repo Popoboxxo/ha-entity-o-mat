@@ -78,6 +78,17 @@ restore:
       default: false
       selector:
         boolean:
+    strategy:
+      name: Conflict strategy
+      description: strict refuses populated windows; gap_fill/overwrite/additive merge.
+      default: strict
+      selector:
+        select:
+          options:
+            - strict
+            - gap_fill
+            - overwrite
+            - additive
     change_reason:
       name: Change reason
       description: Reason recorded in the journal.
@@ -161,6 +172,12 @@ splice:
             - gap_fill
             - overwrite
             - additive
+    convert_units:
+      name: Convert units
+      description: Convert known unit pairs (W/kW, Wh/kWh, ...) automatically.
+      default: true
+      selector:
+        boolean:
     dry_run:
       name: Dry run
       description: Preview only, no write.
@@ -247,6 +264,14 @@ sanitize:
       default: false
       selector:
         boolean:
+    downsample_seconds:
+      name: Downsample interval
+      description: Aggregate states into buckets of this many seconds.
+      selector:
+        number:
+          min: 10
+          max: 86400
+          step: 10
     dry_run:
       name: Dry run
       default: true
@@ -419,5 +444,116 @@ simulate:
       name: Live entity
       description: Create a live entity object for every simulated entity.
       default: true
+      selector:
+        boolean:
+
+commit_sandbox:
+  name: Commit sandbox
+  description: >-
+    Merge a sandbox snapshot or sandbox entity back onto a target entity with a
+    conflict strategy. Optionally removes the sandbox afterwards.
+  fields:
+    entity_id:
+      name: Target entity
+      required: true
+      selector:
+        entity:
+          multiple: false
+    snapshot_id:
+      name: Sandbox snapshot
+      selector:
+        text:
+    sandbox_entity_id:
+      name: Or sandbox entity
+      selector:
+        entity:
+          multiple: false
+    start:
+      name: Window start
+      selector:
+        text:
+    end:
+      name: Window end
+      selector:
+        text:
+    statistic_id:
+      name: Statistic ID
+      selector:
+        text:
+    strategy:
+      name: Strategy
+      default: overwrite
+      selector:
+        select:
+          options:
+            - gap_fill
+            - overwrite
+            - additive
+    remove_source:
+      name: Remove sandbox
+      description: Delete the sandbox entity/history after a successful commit.
+      default: false
+      selector:
+        boolean:
+    dry_run:
+      name: Dry run
+      default: true
+      selector:
+        boolean:
+    confirm_write:
+      name: Confirm recorder write
+      default: false
+      selector:
+        boolean:
+    change_reason:
+      name: Change reason
+      selector:
+        text:
+
+operations:
+  name: Operations
+  description: >-
+    List receipts, journal entries and snapshots for an entity (the undo/version
+    history).
+  fields:
+    entity_id:
+      name: Entity
+      selector:
+        entity:
+          multiple: false
+    limit:
+      name: Limit
+      default: 100
+      selector:
+        number:
+          min: 1
+          max: 500
+          step: 1
+
+energy_swap:
+  name: Energy dashboard swap
+  description: >-
+    Replace a statistic id inside the Energy Dashboard preferences (A -> B).
+    Only the preferences are changed; the statistics themselves must already
+    exist under the target id.
+  fields:
+    from_statistic_id:
+      name: From statistic
+      required: true
+      selector:
+        text:
+    to_statistic_id:
+      name: To statistic
+      required: true
+      selector:
+        text:
+    dry_run:
+      name: Dry run
+      default: true
+      selector:
+        boolean:
+    confirm_write:
+      name: Confirm write
+      default: false
       selector:
         boolean:

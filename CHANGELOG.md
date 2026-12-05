@@ -4,6 +4,53 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.0.3] — 2026-12-05
+
+### Added
+
+- **Short-term statistics** (`statistics_short_term`, 5-minute rows) are now
+  read, written, diffed, spliced, sanitized and undone alongside the hourly
+  rows, so 5-minute graphs and energy details stay consistent.
+- **Sum propagation after the edited window** — changing the last `sum` in a
+  window shifts every later hourly and short-term `sum` row by the delta.
+  Undo reverses the shift exactly. This is the feature that makes marker
+  corrections survive into all following statistics.
+- **Automatic pre-snapshot** before every recorder mutation; the snapshot id
+  is stored on the receipt/journal entry and returned as `pre_snapshot_id`.
+- **`entity_o_mat.operations`** — lists receipts, journal entries and snapshots
+  (the version/undo history) for one entity.
+- **Restore strategies** — `strict` (default, old behaviour), `gap_fill`,
+  `overwrite` and `additive`, mirroring splice.
+- **`entity_o_mat.commit_sandbox`** — merge a sandbox snapshot or live sandbox
+  entity back onto a target, optionally removing the sandbox afterwards.
+- **Unit conversion** for known pairs (W/kW/MW, Wh/kWh/MWh, Pa/hPa) during
+  splice (`convert_units`), plus warnings for unknown unit and `state_class`
+  mismatches.
+- **Downsampling** (`downsample_seconds`) in sanitize — aggregate noisy states
+  into numeric buckets.
+- **Forensic depth** — exact state/attribute footprint, short-term counts,
+  negative `sum` deltas, unit conflicts, orphan `statistics_meta` detection and
+  detection of active InfluxDB/Prometheus sinks.
+- **Panel range selection** — drag a range on the chart and run remove-spikes,
+  scale, downsample, splice, commit-sandbox or open the operations history.
+- **Live overlay** in the panel: the stored snapshot is compared against the
+  current entity timeline (WebSocket `timeline` now accepts `entity_id`).
+- **`entity_o_mat.energy_swap`** — replace a statistic id in the Energy
+  Dashboard preferences (A→B) with `dry_run`/`confirm_write`; analyze reports
+  the current Energy Dashboard references.
+- **Fuller registry identity** in `meta.json`: `original_name`, `icon`,
+  `device_id`, `entity_category`, `disabled_by`, `hidden_by`, `platform`,
+  `config_entry_id`, `labels`, `capabilities`, and `state_class`.
+
+### Changed
+
+- `gap_fill` now also replaces `unavailable`/`unknown` values, not just missing
+  timestamps.
+- Delete/purge paths include short-term statistics rows.
+- `splice` reports the applied `sum_shift`, and restore/sanitize/sandbox writes
+  perform best-effort post-mutation updates for `utility_meter`/template/
+  integration platforms.
+
 ## [0.0.2] — 2026-12-05
 
 ### Fixed

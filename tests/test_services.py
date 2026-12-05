@@ -374,3 +374,87 @@ def test_splice_plan_into_target(tmp_path, monkeypatch) -> None:
     assert response["added_states"] == 1
     assert response["changed_states"] == 0
     assert response["strategy"] == "gap_fill"
+
+
+def test_operations_lists_receipts(tmp_path, monkeypatch) -> None:
+    _patch(monkeypatch)
+    hass = _Hass(tmp_path)
+    store = svc.ReceiptStore(tmp_path / ".storage" / "entity_o_mat")
+    from custom_components.entity_o_mat.recorder_writer import RestoreReceipt
+
+    store.add(
+        RestoreReceipt(
+            receipt_id="rst_1",
+            entity_id="sensor.a",
+            snapshot_id="abc",
+            applied_at="2026-11-01T00:00:00Z",
+        )
+    )
+    response = asyncio.run(svc.async_handle_operations(hass, _Call(entity_id="sensor.a")))
+    assert response["entity_id"] == "sensor.a"
+    assert response["receipts"][0]["receipt_id"] == "rst_1"
+
+
+def test_commit_sandbox_plan_reads_snapshot(tmp_path, monkeypatch) -> None:
+    _patch(monkeypatch, timeline_factory=lambda eid, w: _timeline(eid, w))
+    hass = _Hass(tmp_path)
+    source = svc.timeline_to_snapshot(
+        _timeline("sensor.sandbox", Window(WINDOW[0], WINDOW[1])),
+        Window(WINDOW[0], WINDOW[1]),
+    )
+    store = svc.SnapshotStore(tmp_path / "entity_o_mat" / "snapshots")
+    snapshot_id = store.save(source)
+
+    target = svc.timeline_to_snapshot(
+        _timeline("sensor.target", Window(WINDOW[0], WINDOW[1])),
+        Window(WINDOW[0], WINDOW[1]),
+    )
+
+    async def _load(hass_, entity_id, window, statistic_id=None):
+        return target
+
+    monkeypatch.setattr(svc, "_load_live_snapshot", _load)
+    response = asyncio.run(
+        svc.async_handle_commit_sandbox(
+            hass,
+            _Call(entity_id="sensor.target", snapshot_id=snapshot_id),
+        )
+    )
+    assert response["recorder_written"] is False
+    assert response["strategy"] == "overwrite"
+    assert "diff" in response
+
+
+def test_sanitize_downsample_is_reported(tmp_path, monkeypatch) -> None:
+    _patch(monkeypatch)
+    _patch_live(monkeypatch, _live_snapshot("sensor.a", Window(WINDOW[0], WINDOW[1]), spike=False))
+    response = asyncio.run(
+        svc.async_handle_sanitize(
+            _Hass(tmp_path),
+            _Call(
+                entity_id="sensor.a",
+                start=WINDOW[0],
+                end=WINDOW[1],
+                downsample_seconds=600,
+            ),
+        )
+    )
+    assert response["downsampled"] >= 0
+
+
+def test_replace_statistic_ids_walks_nested_preferences() -> None:
+    from custom_components.entity_o_mat.services import _replace_statistic_ids
+
+    payload = {
+        "energy_sources": [
+            {"type": "grid", "flow_from": [{"stat_energy_from": "sensor.old"}]},
+            {"type": "solar", "stat_energy_from": "sensor.old"},
+        ],
+        "device_consumption": [{"stat_consumption": "sensor.old"}],
+        "untouched": "sensor.other",
+    }
+    changed = _replace_statistic_ids(payload, "sensor.old", "sensor.new")
+    assert len(changed) == 3
+    assert payload["energy_sources"][0]["flow_from"][0]["stat_energy_from"] == "sensor.new"
+    assert payload["device_consumption"][0]["stat_consumption"] == "sensor.new"
+    assert payload["untouched"] == "sensor.other"

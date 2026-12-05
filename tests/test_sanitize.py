@@ -98,3 +98,17 @@ def test_recalibrate_without_statistics_is_a_noop() -> None:
     result = sanitize_snapshot(snapshot, SanitizeOptions(recalibrate_sum=True))
     assert result.recalibrated == 0
     assert result.snapshot.statistics == ()
+
+
+def test_downsample_averages_numeric_states() -> None:
+    snapshot = _snapshot(
+        [
+            ("2026-11-01T00:00:00Z", "1.000"),
+            ("2026-11-01T00:01:00Z", "3.000"),
+            ("2026-11-01T00:10:00Z", "5.000"),
+        ]
+    )
+    result = sanitize_snapshot(snapshot, SanitizeOptions(downsample_seconds=600))
+    assert result.downsampled == 1
+    assert len(result.snapshot.states) == 2
+    assert float(result.snapshot.states[0].state) == 2.0

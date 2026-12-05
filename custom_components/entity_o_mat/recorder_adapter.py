@@ -54,6 +54,7 @@ class EntityTimeline:
     entity_id: str
     states: tuple[StateRecord, ...] = ()
     statistics: tuple[StatisticsRecord, ...] = ()
+    short_term: tuple[StatisticsRecord, ...] = ()
     statistics_meta: tuple[SnapshotStatisticsMeta, ...] = ()
     restore_state: StateRecord | None = None
 
@@ -129,6 +130,9 @@ def statistics_meta_from_row(statistic_id: str, row: Mapping[str, Any]) -> Snaps
 def meta_from_registry_entry(entity_id: str, entry: Mapping[str, Any] | None) -> SnapshotMeta:
     """Build snapshot meta from an entity-registry-shaped mapping."""
     entry = entry or {}
+    labels = entry.get("labels") or ()
+    if isinstance(labels, str):
+        labels = (labels,)
     return SnapshotMeta(
         entity_id=entity_id,
         unique_id=entry.get("unique_id"),
@@ -136,6 +140,17 @@ def meta_from_registry_entry(entity_id: str, entry: Mapping[str, Any] | None) ->
         area_id=entry.get("area_id"),
         unit_of_measurement=entry.get("unit_of_measurement"),
         device_class=entry.get("device_class"),
+        state_class=entry.get("state_class"),
+        original_name=entry.get("original_name"),
+        icon=entry.get("icon"),
+        device_id=entry.get("device_id"),
+        entity_category=entry.get("entity_category"),
+        disabled_by=entry.get("disabled_by"),
+        hidden_by=entry.get("hidden_by"),
+        platform=entry.get("platform"),
+        config_entry_id=entry.get("config_entry_id"),
+        labels=tuple(sorted(str(label) for label in labels)),
+        capabilities=dict(entry.get("capabilities") or {}),
     )
 
 
@@ -184,9 +199,12 @@ async def async_load_entity(
     """
     statistic_id = statistic_id or entity_id
 
-    state_rows, statistic_rows, statistics_meta_row = await recorder_executor(hass)(
-        _fetch_all, reader, entity_id, statistic_id, window
-    )
+    (
+        state_rows,
+        statistic_rows,
+        short_term_rows,
+        statistics_meta_row,
+    ) = await recorder_executor(hass)(_fetch_all, reader, entity_id, statistic_id, window)
 
     statistics_meta = (
         ()
@@ -197,6 +215,7 @@ async def async_load_entity(
         entity_id=entity_id,
         states=_rows_to_states(state_rows, window),
         statistics=_rows_to_statistics(statistic_rows, window),
+        short_term=_rows_to_statistics(short_term_rows, window),
         statistics_meta=statistics_meta,
         restore_state=restore_state,
     )
@@ -210,12 +229,14 @@ def _fetch_all(
 ) -> tuple[
     Sequence[Mapping[str, Any]],
     Sequence[Mapping[str, Any]],
+    Sequence[Mapping[str, Any]],
     Mapping[str, Any] | None,
 ]:
     """Run all reads in a single executor hop (no partial event-loop returns)."""
     return (
         reader.fetch_states(entity_id, window),
         reader.fetch_statistics(statistic_id, window),
+        reader.fetch_short_term(statistic_id, window),
         reader.fetch_statistics_meta(statistic_id),
     )
 
@@ -297,6 +318,7 @@ class SqliteRecorderReader:
                 Statistics.max,
                 Statistics.state,
                 Statistics.sum,
+                Statistics.mean_weight,
             )
             .join(StatisticsMeta, Statistics.metadata_id == StatisticsMeta.id)
             .where(
@@ -308,6 +330,93 @@ class SqliteRecorderReader:
         )
         with self._session() as session:
             return [dict(row._mapping) for row in session.execute(stmt)]
+
+    def fetch_short_term(self, statistic_id: str, window: Window) -> Sequence[Mapping[str, Any]]:
+        from sqlalchemy import select  # noqa: PLC0415
+
+        _, _, _, _, StatisticsMeta = self._models()
+        from homeassistant.components.recorder.db_schema import (  # noqa: PLC0415
+            StatisticsShortTerm,
+        )
+
+        start_ts, end_ts = _window_epochs(window)
+        stmt = (
+            select(
+                StatisticsShortTerm.start_ts,
+                StatisticsShortTerm.mean,
+                StatisticsShortTerm.min,
+                StatisticsShortTerm.max,
+                StatisticsShortTerm.state,
+                StatisticsShortTerm.sum,
+                StatisticsShortTerm.mean_weight,
+            )
+            .join(
+                StatisticsMeta,
+                StatisticsShortTerm.metadata_id == StatisticsMeta.id,
+            )
+            .where(
+                StatisticsMeta.statistic_id == statistic_id,
+                StatisticsShortTerm.start_ts >= start_ts,
+                StatisticsShortTerm.start_ts <= end_ts,
+            )
+            .order_by(StatisticsShortTerm.start_ts)
+        )
+        with self._session() as session:
+            return [dict(row._mapping) for row in session.execute(stmt)]
+
+    def fetch_footprint(self, entity_id: str, statistic_id: str | None = None) -> dict[str, Any]:
+        """Exact-ish database footprint (rows and attribute bytes)."""
+        from sqlalchemy import func, select  # noqa: PLC0415
+
+        States, StateAttributes, StatesMeta, Statistics, StatisticsMeta = self._models()
+        statistic_id = statistic_id or entity_id
+        with self._session() as session:
+            states_meta_id = session.execute(
+                select(StatesMeta.metadata_id).where(StatesMeta.entity_id == entity_id)
+            ).scalar_one_or_none()
+            state_count = 0
+            attribute_bytes = 0
+            if states_meta_id is not None:
+                state_count = session.execute(
+                    select(func.count())
+                    .select_from(States)
+                    .where(States.metadata_id == states_meta_id)
+                ).scalar_one()
+                attribute_bytes = session.execute(
+                    select(func.coalesce(func.sum(func.length(StateAttributes.shared_attrs)), 0))
+                    .select_from(States)
+                    .join(
+                        StateAttributes,
+                        States.attributes_id == StateAttributes.attributes_id,
+                    )
+                    .where(States.metadata_id == states_meta_id)
+                ).scalar_one()
+            statistics_meta_id = session.execute(
+                select(StatisticsMeta.id).where(StatisticsMeta.statistic_id == statistic_id)
+            ).scalar_one_or_none()
+            statistics_count = 0
+            short_term_count = 0
+            if statistics_meta_id is not None:
+                statistics_count = session.execute(
+                    select(func.count())
+                    .select_from(Statistics)
+                    .where(Statistics.metadata_id == statistics_meta_id)
+                ).scalar_one()
+                from homeassistant.components.recorder.db_schema import (  # noqa: PLC0415
+                    StatisticsShortTerm,
+                )
+
+                short_term_count = session.execute(
+                    select(func.count())
+                    .select_from(StatisticsShortTerm)
+                    .where(StatisticsShortTerm.metadata_id == statistics_meta_id)
+                ).scalar_one()
+        return {
+            "states": int(state_count),
+            "state_attribute_bytes": int(attribute_bytes or 0),
+            "statistics": int(statistics_count),
+            "statistics_short_term": int(short_term_count),
+        }
 
     def fetch_statistics_meta(self, statistic_id: str) -> Mapping[str, Any] | None:
         from sqlalchemy import select  # noqa: PLC0415
@@ -359,5 +468,15 @@ def read_entity_meta(hass: Any, entity_id: str) -> SnapshotMeta:
         "area_id": getattr(entry, "area_id", None),
         "unit_of_measurement": attributes.get("unit_of_measurement"),
         "device_class": attributes.get("device_class"),
+        "state_class": attributes.get("state_class"),
+        "icon": getattr(entry, "icon", None),
+        "device_id": getattr(entry, "device_id", None),
+        "entity_category": getattr(entry, "entity_category", None),
+        "disabled_by": getattr(entry, "disabled_by", None),
+        "hidden_by": getattr(entry, "hidden_by", None),
+        "platform": getattr(entry, "platform", None),
+        "config_entry_id": getattr(entry, "config_entry_id", None),
+        "labels": tuple(getattr(entry, "labels", ()) or ()),
+        "capabilities": dict(getattr(entry, "capabilities", {}) or {}),
     }
     return meta_from_registry_entry(entity_id, payload)

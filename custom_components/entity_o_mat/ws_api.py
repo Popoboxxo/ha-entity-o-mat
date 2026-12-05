@@ -88,7 +88,10 @@ async def ws_preview(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "entity_o_mat/timeline",
-        vol.Required("snapshot_id"): str,
+        vol.Optional("snapshot_id"): str,
+        vol.Optional("entity_id"): str,
+        vol.Optional("start"): str,
+        vol.Optional("end"): str,
         vol.Optional("max_points", default=300): int,
     }
 )
@@ -96,13 +99,25 @@ async def ws_preview(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
 async def ws_timeline(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
     from pathlib import Path  # noqa: PLC0415
 
+    from . import services as svc  # noqa: PLC0415
     from .snapshot import SnapshotStore  # noqa: PLC0415
 
-    store = SnapshotStore(Path(hass.config.path(DOMAIN, "snapshots")))
-    try:
-        snapshot = await hass.async_add_executor_job(store.load, msg["snapshot_id"])
-    except FileNotFoundError:
-        connection.send_error(msg["id"], "not_found", "unknown snapshot_id")
+    if msg.get("snapshot_id"):
+        store = SnapshotStore(Path(hass.config.path(DOMAIN, "snapshots")))
+        try:
+            snapshot = await hass.async_add_executor_job(store.load, msg["snapshot_id"])
+        except FileNotFoundError:
+            connection.send_error(msg["id"], "not_found", "unknown snapshot_id")
+            return
+    elif msg.get("entity_id"):
+        window = svc._window_from_call(dict(msg))
+        try:
+            snapshot = await svc._load_live_snapshot(hass, msg["entity_id"], window)
+        except Exception as err:  # noqa: BLE001 - reported to the panel
+            connection.send_error(msg["id"], "live_failed", str(err))
+            return
+    else:
+        connection.send_error(msg["id"], "invalid_request", "snapshot_id or entity_id required")
         return
 
     max_points = max(10, min(int(msg.get("max_points", 300)), 2000))
@@ -126,7 +141,7 @@ async def ws_timeline(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
     connection.send_result(
         msg["id"],
         {
-            "snapshot_id": msg["snapshot_id"],
+            "snapshot_id": msg.get("snapshot_id"),
             "entity_id": snapshot.entity_id,
             "window": snapshot.window.as_dict(),
             "total_states": len(snapshot.states),

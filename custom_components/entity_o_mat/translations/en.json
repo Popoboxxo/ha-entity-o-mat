@@ -70,6 +70,10 @@
         "confirm_write": {
           "name": "Confirm recorder write",
           "description": "Explicit safety gate for the recorder write; the write is undoable."
+        },
+        "strategy": {
+          "name": "Conflict strategy",
+          "description": "strict, gap_fill, overwrite or additive."
         }
       }
     },
@@ -140,6 +144,10 @@
         "change_reason": {
           "name": "Change reason",
           "description": "Journal reason."
+        },
+        "convert_units": {
+          "name": "Convert units",
+          "description": "Convert known unit pairs automatically."
         }
       }
     },
@@ -198,6 +206,10 @@
         "change_reason": {
           "name": "Change reason",
           "description": "Journal reason."
+        },
+        "downsample_seconds": {
+          "name": "Downsample interval",
+          "description": "Aggregate states into buckets of this many seconds."
         }
       }
     },
@@ -312,6 +324,92 @@
         "write_state": {
           "name": "Mirror state machine",
           "description": "Create a live entity object for every simulated entity."
+        }
+      }
+    },
+    "commit_sandbox": {
+      "name": "Commit sandbox",
+      "description": "Merge a sandbox back onto a target entity.",
+      "fields": {
+        "entity_id": {
+          "name": "Target entity",
+          "description": "Target entity."
+        },
+        "snapshot_id": {
+          "name": "Sandbox snapshot",
+          "description": "Snapshot id."
+        },
+        "sandbox_entity_id": {
+          "name": "Or sandbox entity",
+          "description": "Sandbox entity."
+        },
+        "start": {
+          "name": "Window start",
+          "description": "ISO-8601 start."
+        },
+        "end": {
+          "name": "Window end",
+          "description": "ISO-8601 end."
+        },
+        "statistic_id": {
+          "name": "Statistic ID",
+          "description": "Statistics ID."
+        },
+        "strategy": {
+          "name": "Strategy",
+          "description": "gap_fill, overwrite or additive."
+        },
+        "remove_source": {
+          "name": "Remove sandbox",
+          "description": "Delete the sandbox after commit."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Preview only."
+        },
+        "confirm_write": {
+          "name": "Confirm recorder write",
+          "description": "Gate for the write."
+        },
+        "change_reason": {
+          "name": "Change reason",
+          "description": "Journal reason."
+        }
+      }
+    },
+    "operations": {
+      "name": "Operations",
+      "description": "List receipts, journal and snapshots for an entity.",
+      "fields": {
+        "entity_id": {
+          "name": "Entity",
+          "description": "Filter by entity."
+        },
+        "limit": {
+          "name": "Limit",
+          "description": "Maximum entries."
+        }
+      }
+    },
+    "energy_swap": {
+      "name": "Energy dashboard swap",
+      "description": "Replace a statistic id inside the Energy Dashboard preferences.",
+      "fields": {
+        "from_statistic_id": {
+          "name": "From statistic",
+          "description": "Old statistic id."
+        },
+        "to_statistic_id": {
+          "name": "To statistic",
+          "description": "New statistic id."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Preview only."
+        },
+        "confirm_write": {
+          "name": "Confirm write",
+          "description": "Gate for the write."
         }
       }
     }

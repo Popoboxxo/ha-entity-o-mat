@@ -10,10 +10,14 @@ Historie (Kurzzeit-`states` und Langzeit-`statistics`).
 
 ## Status
 
-HACS-Grundgerüst mit lauffähiger **Phase 1 (Engine + Services)** und einem
-**Phase-2-Seed** (Szenarien + Ground-Truth-Scanner). Zielplattform ist
-**Home Assistant 2026.11**. Diskussionsgrundlage:
+Lauffähige Integration mit vollständiger Engine, Live-Entitäten, Simulator und
+Sidebar-Panel. Zielplattform ist **Home Assistant 2026.11**. Diskussionsgrundlage:
 [`docs/architekturkonzept.md`](docs/architekturkonzept.md).
+
+Seit **0.0.3** sind zusätzlich Short-term-Statistics, Summen-Propagation ab dem
+bearbeiteten Fenster, automatische Pre-Snapshots, Restore-Strategien,
+Sandbox-Commit, Einheiten-Konvertierung, Downsampling und eine tiefere Forensik
+enthalten.
 
 Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
 
@@ -27,9 +31,10 @@ Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
 | `services.py` | `entity_o_mat.snapshot` / `restore` / `diff` |
 | `scenario.py` | Szenario-YAML → Timelines + Ground Truth (Phase 2) |
 | `analysis.py` | Forensik: Footprint, Lücken, Spike-/Dropout-/Reset-Scanner |
-| `merge.py` | Splice-Strategien `gap_fill` / `overwrite` / `additive` |
-| `sanitize.py` | Spike-/Dropout-Entfernung, Skalierung, monotone Summen |
+| `merge.py` | Splice-Strategien `gap_fill` / `overwrite` / `additive`, Einheiten-Konvertierung |
+| `sanitize.py` | Spike-/Dropout-Entfernung, Skalierung, Downsampling, monotone Summen |
 | `clone.py` | Registry-Identität für Sandbox-Klone |
+| `recorder_writer.py` | Insert/Replace/Undo inkl. Short-term-Statistics und Summen-Propagation |
 | `simulation.py` | Szenario-Laufzeit: Start/Stop/Compare, `sim_*`-Namespace |
 | `ws_api.py` | `list_snapshots`, `preview`, `subscribe_progress` |
 | `panel.py` + `frontend/` | Sidebar-Panel mit SVG-Zeitstrahl und Diff-Tabelle |
@@ -43,20 +48,33 @@ Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
   baut den Snapshot und legt ihn (nur bei `dry_run: false`) als Blob + Index +
   Journal-Eintrag ab.
 - `entity_o_mat.restore` — lädt einen Snapshot und plant die Wiederherstellung.
-  **Phase 1 schreibt noch nicht in den Recorder**: der Plan wird validiert,
-  optional journalisiert und meldet `recorder_written: false`. Der Schreibpfad
-  folgt, sobald er gegen die geteilte HA-Testinstanz verifiziert ist.
+  Schreibt nur mit `confirm_write: true` und `dry_run: false` in den Recorder
+  und legt vorher automatisch einen Pre-Snapshot an. Konfliktstrategien:
+  `strict` (Standard), `gap_fill`, `overwrite`, `additive`.
 - `entity_o_mat.diff` — vergleicht zwei gespeicherte Snapshots (auch klon-übergreifend).
 - `entity_o_mat.clone` — legt eine neue Sandbox-Entität mit frischer `unique_id` an.
-- `entity_o_mat.splice` — Zeitraum aus einem Snapshot übernehmen (`gap_fill`/`overwrite`/`additive`).
-- `entity_o_mat.sanitize` — Spikes/Dropouts entfernen, skalieren, `sum` monoton rekalibrieren.
-- `entity_o_mat.analyze` — Footprint, Zustandslücken, Statistik-Löcher, Anomalien.
+- `entity_o_mat.splice` — Zeitraum aus einem Snapshot übernehmen (`gap_fill`/`overwrite`/`additive`),
+  inklusive `convert_units` für bekannte Einheitenpaare.
+- `entity_o_mat.sanitize` — Spikes/Dropouts entfernen, skalieren, `sum` monoton
+  rekalibrieren, mit `downsample_seconds` aggregieren.
+- `entity_o_mat.commit_sandbox` — Sandbox-Snapshot oder Sandbox-Entität zurück
+  auf ein Ziel übernehmen, optional Sandbox entfernen.
+- `entity_o_mat.operations` — Receipts, Journal und Snapshots einer Entität
+  auflisten (Undo-/Versionshistorie).
+- `entity_o_mat.energy_swap` — eine Statistik-ID in den Energy-Dashboard-
+  Einstellungen von A nach B tauschen (dry-run + confirm_write).
+- `entity_o_mat.analyze` — Footprint, Zustandslücken, Statistik-Löcher,
+  Anomalien, negative Summen-Deltas, Einheitenkonflikte, Energy-Dashboard-
+  Referenzen und externe Sinks.
 - `entity_o_mat.simulate` — Szenario starten/stoppen/abfragen/bewerten (Ground Truth).
-- `entity_o_mat.undo` — letzte Mutation anhand des Receipts exakt rückgängig machen.
+- `entity_o_mat.undo` — letzte Mutation anhand des Receipts exakt rückgängig machen,
+  inklusive Summen-Rückrechnung.
 
-Dazu ein Sidebar-Panel (`Entity-O-Mat`) und WebSocket-Kommandos
+Dazu ein Sidebar-Panel (`Entity-O-Mat`) mit SVG-Zeitstrahl, Maus-Zeitraumauswahl,
+Live-Overlay, Diff-Tabelle, Simulationssteuerung und Direktaktionen (Spikes,
+Skalieren, Downsample, Splice, Sandbox-Commit, Operations). WebSocket-Kommandos:
 `entity_o_mat/list_snapshots`, `entity_o_mat/preview`,
-`entity_o_mat/subscribe_progress`.
+`entity_o_mat/timeline` (Snapshot oder Live-Entität), `entity_o_mat/subscribe_progress`.
 
 Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 
@@ -67,7 +85,7 @@ Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 3. Integration „HA Entity-O-Mat" herunterladen und Home Assistant neu starten
 4. Einstellungen → Geräte & Dienste → Integration hinzufügen → „Entity-O-Mat"
 
-Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.0.2**.
+Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.0.3**.
 
 ## Struktur
 

@@ -1,6 +1,6 @@
 # ADR-0002 — Restore-Semantik: Gap-Fill ohne `old_state_id`-Rekonstruktion
 
-- **Status:** Accepted
+- **Status:** Accepted; Konfliktverhalten teilweise ersetzt durch ADR-0005
 - **Datum:** 2026-12-05
 - **Kontext:** Offene Frage 3 aus `docs/architekturkonzept.md`.
 

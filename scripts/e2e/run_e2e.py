@@ -554,6 +554,15 @@ async def run(args: argparse.Namespace) -> None:
         )
         if not timeline.get("points") or timeline.get("total_states", 0) == 0:
             raise E2EFailure(f"WS timeline empty: {timeline}")
+        live_timeline = await harness.ws_call(
+            "entity_o_mat/timeline",
+            entity_id=SOURCE_ENTITY,
+            start=_iso(window_start),
+            end=_iso(window_end),
+            max_points=200,
+        )
+        if not live_timeline.get("points"):
+            raise E2EFailure(f"WS live overlay empty: {live_timeline}")
         asset = await harness.asset_status("/entity_o_mat_static/eom-panel.js")
         if asset != 200:
             raise E2EFailure(f"panel asset not served: HTTP {asset}")
@@ -674,6 +683,27 @@ async def run(args: argparse.Namespace) -> None:
         await harness.call(
             "entity_o_mat", "undo", {"receipt_id": sanitized["receipt_id"]}, response=True
         )
+        downsampled = await harness.call(
+            "entity_o_mat",
+            "sanitize",
+            {
+                "entity_id": splice_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "downsample_seconds": 300,
+                "dry_run": False,
+                "confirm_write": True,
+            },
+            response=True,
+        )
+        if not downsampled.get("recorder_written") or downsampled.get("downsampled", 0) == 0:
+            raise E2EFailure(f"downsample did nothing: {downsampled}")
+        await harness.call(
+            "entity_o_mat",
+            "undo",
+            {"receipt_id": downsampled["receipt_id"]},
+            response=True,
+        )
         restored = await harness.call(
             "entity_o_mat",
             "snapshot",
@@ -691,6 +721,251 @@ async def run(args: argparse.Namespace) -> None:
             "entity_o_mat", "undo", {"receipt_id": spliced["receipt_id"]}, response=True
         )
         print("  scaled and restored by undo", flush=True)
+
+        print("analyze reports deeper footprint", flush=True)
+        deep = await harness.call(
+            "entity_o_mat",
+            "analyze",
+            {
+                "entity_id": SOURCE_ENTITY,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+            },
+            response=True,
+        )
+        if not deep.get("database") or deep["database"].get("states", 0) == 0:
+            raise E2EFailure(f"analyze footprint missing: {deep.get('database')}")
+        if deep["database"].get("statistics_short_term", 0) == 0:
+            raise E2EFailure(f"analyze short-term footprint missing: {deep['database']}")
+        if "external_sinks" not in deep:
+            raise E2EFailure("analyze did not report external sinks")
+        if "energy_dashboard" not in deep:
+            raise E2EFailure("analyze did not report Energy Dashboard references")
+        energy = await harness.call(
+            "entity_o_mat",
+            "energy_swap",
+            {
+                "from_statistic_id": SOURCE_ENTITY,
+                "to_statistic_id": "sensor.e2e_energy_target",
+            },
+            response=True,
+        )
+        if energy.get("recorder_written"):
+            raise E2EFailure(f"energy_swap dry run wrote: {energy}")
+        if "changed_paths" not in energy:
+            raise E2EFailure(f"energy_swap returned no preview: {energy}")
+        print(
+            f"  db states={deep['database']['states']}, "
+            f"short_term={deep['database']['statistics_short_term']}",
+            flush=True,
+        )
+
+        print("operations lists the version history", flush=True)
+        ops = await harness.call(
+            "entity_o_mat",
+            "operations",
+            {"entity_id": SOURCE_ENTITY, "limit": 50},
+            response=True,
+        )
+        if not ops.get("snapshots") or not ops.get("journal"):
+            raise E2EFailure(f"operations history is empty: {ops}")
+        if not any(entry.get("action") == "snapshot" for entry in ops["journal"]):
+            raise E2EFailure("operations journal has no snapshot entry")
+        print(
+            f"  {len(ops['snapshots'])} snapshots, {len(ops['journal'])} journal entries",
+            flush=True,
+        )
+
+        print("restore strategies into a fresh entity", flush=True)
+        strategy_entity = "sensor.power_a_strategy"
+        await harness.call("e2e_driver", "clear_entity", {"entity_id": strategy_entity})
+        first = await harness.call(
+            "entity_o_mat",
+            "restore",
+            {
+                "snapshot_id": snapshot_id,
+                "entity_id": strategy_entity,
+                "strategy": "gap_fill",
+                "dry_run": False,
+                "confirm_write": True,
+                "change_reason": "e2e gap_fill",
+            },
+            response=True,
+        )
+        if not first.get("recorder_written") or not first.get("receipt_id"):
+            raise E2EFailure(f"gap_fill restore did not write: {first}")
+        second = await harness.call(
+            "entity_o_mat",
+            "restore",
+            {
+                "snapshot_id": snapshot_id,
+                "entity_id": strategy_entity,
+                "strategy": "overwrite",
+                "dry_run": False,
+                "confirm_write": True,
+                "change_reason": "e2e overwrite",
+                "write_state": False,
+            },
+            response=True,
+        )
+        if not second.get("recorder_written"):
+            raise E2EFailure(f"overwrite restore was refused: {second}")
+        if not second.get("pre_snapshot_id"):
+            raise E2EFailure("overwrite restore did not report a pre-snapshot")
+        strategy_snapshot = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": strategy_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        strategy_diff = await harness.call(
+            "entity_o_mat",
+            "diff",
+            {"snapshot_a": snapshot_id, "snapshot_b": strategy_snapshot["snapshot_id"]},
+            response=True,
+        )
+        if not strategy_diff.get("identical"):
+            raise E2EFailure(f"overwrite restore differs from source: {strategy_diff}")
+        await harness.call(
+            "entity_o_mat", "undo", {"receipt_id": second["receipt_id"]}, response=True
+        )
+        await harness.call(
+            "entity_o_mat", "undo", {"receipt_id": first["receipt_id"]}, response=True
+        )
+        print("  gap_fill + overwrite wrote and undid", flush=True)
+
+        print("commit a sandbox snapshot onto a target", flush=True)
+        commit_entity = "sensor.power_a_commit"
+        await harness.call("e2e_driver", "clear_entity", {"entity_id": commit_entity})
+        committed = await harness.call(
+            "entity_o_mat",
+            "commit_sandbox",
+            {
+                "entity_id": commit_entity,
+                "snapshot_id": snapshot_id,
+                "strategy": "overwrite",
+                "dry_run": False,
+                "confirm_write": True,
+                "change_reason": "e2e sandbox commit",
+            },
+            response=True,
+        )
+        if not committed.get("recorder_written"):
+            raise E2EFailure(f"commit_sandbox did not write: {committed}")
+        committed_snapshot = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": commit_entity,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        commit_diff = await harness.call(
+            "entity_o_mat",
+            "diff",
+            {"snapshot_a": snapshot_id, "snapshot_b": committed_snapshot["snapshot_id"]},
+            response=True,
+        )
+        if not commit_diff.get("identical"):
+            raise E2EFailure(f"sandbox commit differs from source: {commit_diff}")
+        await harness.call(
+            "entity_o_mat", "undo", {"receipt_id": committed["receipt_id"]}, response=True
+        )
+        print("  sandbox commit identical, undone", flush=True)
+
+        print("sum propagation shifts every later statistics row", flush=True)
+        sum_target = "sensor.e2e_sum_target"
+        sum_source = "sensor.e2e_sum_source"
+        for entity in (sum_target, sum_source):
+            await harness.call("e2e_driver", "clear_sum_series", {"entity_id": entity})
+
+        async def seed(entity_id: str, points: list[tuple[str, float]]) -> None:
+            await harness.call(
+                "e2e_driver",
+                "seed_sum_series",
+                {
+                    "entity_id": entity_id,
+                    "points": [{"ts": ts, "sum": total} for ts, total in points],
+                },
+            )
+
+        await seed(
+            sum_target,
+            [
+                ("2026-11-01T01:00:00Z", 10.0),
+                ("2026-11-01T02:00:00Z", 20.0),
+                ("2026-11-01T03:00:00Z", 30.0),
+                ("2026-11-01T04:00:00Z", 40.0),
+            ],
+        )
+        await seed(
+            sum_source,
+            [("2026-11-01T01:00:00Z", 10.0), ("2026-11-01T02:00:00Z", 25.0)],
+        )
+        sum_window = {
+            "start": "2026-11-01T01:00:00Z",
+            "end": "2026-11-01T02:00:00Z",
+        }
+        sum_snapshot = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {"entity_id": sum_source, **sum_window, "dry_run": False},
+            response=True,
+        )
+        if sum_snapshot["counts"]["statistics"] != 2:
+            raise E2EFailure(f"sum seed snapshot wrong: {sum_snapshot['counts']}")
+        sum_splice = await harness.call(
+            "entity_o_mat",
+            "splice",
+            {
+                "snapshot_id": sum_snapshot["snapshot_id"],
+                "entity_id": sum_target,
+                "strategy": "overwrite",
+                **sum_window,
+                "dry_run": False,
+                "confirm_write": True,
+                "change_reason": "e2e sum propagation",
+            },
+            response=True,
+        )
+        if sum_splice.get("sum_shift") != 5.0:
+            raise E2EFailure(f"sum delta not propagated: {sum_splice.get('sum_shift')}")
+        shifted = await harness.call(
+            "e2e_driver", "read_sum_series", {"entity_id": sum_target}, response=True
+        )
+        hourly = [row["sum"] for row in shifted["statistics"]]
+        short = [row["sum"] for row in shifted["short_term"]]
+        if hourly != [10.0, 25.0, 35.0, 45.0]:
+            raise E2EFailure(f"hourly sums not shifted: {hourly}")
+        if short != [10.0, 25.0, 35.0, 45.0]:
+            raise E2EFailure(f"short-term sums not shifted: {short}")
+        await harness.call(
+            "entity_o_mat",
+            "undo",
+            {"receipt_id": sum_splice["receipt_id"]},
+            response=True,
+        )
+        restored = await harness.call(
+            "e2e_driver", "read_sum_series", {"entity_id": sum_target}, response=True
+        )
+        if [row["sum"] for row in restored["statistics"]] != [
+            10.0,
+            20.0,
+            30.0,
+            40.0,
+        ]:
+            raise E2EFailure(f"sum shift was not reversed: {restored['statistics']}")
+        for entity in (sum_target, sum_source):
+            await harness.call("e2e_driver", "clear_sum_series", {"entity_id": entity})
+        print("  delta +5 propagated and exactly reversed by undo", flush=True)
 
         print("simulate firmware_spike", flush=True)
         run = await harness.call(

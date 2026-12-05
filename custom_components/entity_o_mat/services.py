@@ -32,7 +32,10 @@ from .const import (
     DOMAIN,
     SERVICE_ANALYZE,
     SERVICE_CLONE,
+    SERVICE_COMMIT_SANDBOX,
     SERVICE_DIFF,
+    SERVICE_ENERGY_SWAP,
+    SERVICE_OPERATIONS,
     SERVICE_RESTORE,
     SERVICE_SANITIZE,
     SERVICE_SIMULATE,
@@ -51,7 +54,7 @@ from .engine import (
     timeline_to_snapshot,
 )
 from .maintenance import async_purge_entity
-from .merge import splice_snapshots
+from .merge import scale_snapshot, splice_snapshots, unit_factor
 from .recorder_adapter import (
     SqliteRecorderReader,
     async_load_entity,
@@ -133,6 +136,7 @@ def _counts(snapshot: Snapshot) -> dict[str, int]:
     return {
         "states": len(snapshot.states),
         "statistics": len(snapshot.statistics),
+        "short_term": len(snapshot.short_term),
         "statistics_meta": len(snapshot.statistics_meta),
     }
 
@@ -226,6 +230,10 @@ async def async_handle_restore(hass: Any, call: Any) -> dict[str, Any]:
     except FileNotFoundError as err:
         raise _validation_error(f"unknown snapshot_id {snapshot_id!r}") from err
 
+    strategy = data.get("strategy", "strict")
+    if strategy not in ("strict", "gap_fill", "overwrite", "additive"):
+        raise _validation_error(f"unknown restore strategy {strategy!r}")
+
     plan = plan_restore(
         snapshot,
         target_entity_id=data.get("entity_id"),
@@ -245,43 +253,63 @@ async def async_handle_restore(hass: Any, call: Any) -> dict[str, Any]:
                 "recorder_written": False,
                 "note": RESTORE_NOTE if dry_run else WRITE_DISABLED_NOTE,
                 "source_snapshot_id": snapshot_id,
+                "strategy": strategy,
             }
         )
         return response
 
+    target = plan.entity_id
+    same_entity = target == snapshot.entity_id
+    live = await _load_live_snapshot(
+        hass, target, snapshot.window, statistic_id=data.get("statistic_id")
+    )
+    pre_snapshot_id = await _pre_snapshot(hass, live)
+
     try:
-        # Only mirror the state machine for a true restore of the same entity.
-        # A clone target is not registered yet; a live state would make the
-        # recorder queue rows that a later cleanup can invalidate.
-        same_entity = plan.entity_id == snapshot.entity_id
-        receipt = await recorder_executor(hass)(
-            apply_snapshot, hass, plan.expected, plan.entity_id, same_entity
-        )
-        if same_entity:
-            receipt = replace(
-                receipt,
-                restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
+        if strategy == "strict":
+            receipt = await recorder_executor(hass)(
+                apply_snapshot, hass, plan.expected, target, same_entity
+            )
+        else:
+            merged = splice_snapshots(
+                snapshot,
+                live,
+                start=snapshot.window.start,
+                end=snapshot.window.end,
+                strategy=strategy,
+            ).snapshot
+            plan = replace(
+                plan,
+                expected=merged,
+                change=(
+                    "update" if (live.states or live.statistics or live.short_term) else "create"
+                ),
+            )
+            receipt = await recorder_executor(hass)(
+                apply_replace, hass, merged, target, same_entity
             )
     except RestoreConflictError as err:
         raise _validation_error(str(err)) from err
 
-    result = commit(plan)
-    entry = replace(result.journal, details={"receipt_id": receipt.receipt_id})
-    await hass.async_add_executor_job(ReceiptStore(_storage_dir(hass)).add, receipt)
-    await hass.async_add_executor_job(FileJournal(_storage_dir(hass)).append, entry)
+    if same_entity and data.get("write_state", True):
+        receipt = replace(
+            receipt,
+            restored_state=_mirror_state(hass, plan.expected, target),
+        )
 
-    response = _plan_response(plan, result, stored=False)
-    response.update(
-        {
-            "recorder_written": True,
-            "note": RESTORE_NOTE,
-            "source_snapshot_id": snapshot_id,
-            "receipt_id": receipt.receipt_id,
-            "receipt": receipt.as_dict(),
-            "journal": entry.as_dict(),
-        }
+    extra = {
+        "strategy": strategy,
+        "source_snapshot_id": snapshot_id,
+        "sum_shift": receipt.sum_shift,
+        "post_mutation": await _post_mutation(hass, target),
+    }
+    return await _finish_mutation(
+        hass,
+        plan,
+        receipt=receipt,
+        extra=extra,
+        pre_snapshot_id=pre_snapshot_id,
     )
-    return response
 
 
 async def async_handle_undo(hass: Any, call: Any) -> dict[str, Any]:
@@ -414,18 +442,82 @@ def _mirror_state(hass: Any, snapshot: Snapshot, target: str) -> bool:
         return False
 
 
+async def _store_snapshot(hass: Any, snapshot: Snapshot) -> str:
+    store = SnapshotStore(_blob_dir(hass))
+    digest = await hass.async_add_executor_job(store.save, snapshot)
+    index = SnapshotIndex(_storage_dir(hass))
+    entry = SnapshotIndexEntry.from_snapshot(digest, snapshot, to_iso_z(datetime.now(tz=UTC)))
+    await hass.async_add_executor_job(index.add, entry)
+    return digest
+
+
+async def _pre_snapshot(hass: Any, snapshot: Snapshot | None) -> str | None:
+    """Store the current state before a mutation (automatic safety net)."""
+    if snapshot is None:
+        return None
+    if not (snapshot.states or snapshot.statistics or snapshot.short_term):
+        return None
+    return await _store_snapshot(hass, snapshot)
+
+
+async def _post_mutation(hass: Any, entity_id: str) -> list[str]:
+    """Best-effort cooperation with stateful helper integrations."""
+    actions: list[str] = []
+    try:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        entry = er.async_get(hass).async_get(entity_id)
+        platform = getattr(entry, "platform", None)
+    except Exception:  # pragma: no cover - HA runtime only
+        platform = None
+
+    if platform in ("integration", "template", "utility_meter"):
+        try:
+            await hass.services.async_call(
+                "homeassistant",
+                "update_entity",
+                {"entity_id": entity_id},
+                blocking=False,
+            )
+            actions.append(f"update_entity:{platform}")
+        except Exception:  # pragma: no cover - defensive
+            pass
+    if platform == "utility_meter":
+        state = hass.states.get(entity_id)
+        try:
+            value = float(state.state) if state is not None else None
+        except (TypeError, ValueError):
+            value = None
+        if value is not None:
+            try:
+                await hass.services.async_call(
+                    "utility_meter",
+                    "calibrate",
+                    {"entity_id": entity_id, "value": value},
+                    blocking=False,
+                )
+                actions.append("utility_meter.calibrate")
+            except Exception:  # pragma: no cover - defensive
+                pass
+    return actions
+
+
 async def _finish_mutation(
     hass: Any,
     plan: Plan,
     *,
     receipt: Any = None,
     extra: dict[str, Any] | None = None,
+    pre_snapshot_id: str | None = None,
 ) -> dict[str, Any]:
     """Journal a plan, persist a receipt and shape the service response."""
     result = commit(plan)
     entry = result.journal
     if receipt is not None:
-        entry = replace(entry, details={"receipt_id": receipt.receipt_id})
+        details: dict[str, Any] = {"receipt_id": receipt.receipt_id}
+        if pre_snapshot_id:
+            details["pre_snapshot_id"] = pre_snapshot_id
+        entry = replace(entry, details=details)
         await hass.async_add_executor_job(ReceiptStore(_storage_dir(hass)).add, receipt)
         await hass.async_add_executor_job(FileJournal(_storage_dir(hass)).append, entry)
     elif not plan.dry_run:
@@ -440,6 +532,8 @@ async def _finish_mutation(
         response["note"] = WRITE_DISABLED_NOTE
     if extra:
         response.update(extra)
+    if pre_snapshot_id:
+        response["pre_snapshot_id"] = pre_snapshot_id
     response["journal"] = entry.as_dict()
     _progress(
         hass,
@@ -475,8 +569,39 @@ async def async_handle_splice(hass: Any, call: Any) -> dict[str, Any]:
         to_iso_z(data["end"]) if data.get("end") else source.window.end,
     )
     live = await _load_live_snapshot(hass, target, window, statistic_id=data.get("statistic_id"))
+
+    conversion_note = None
+    factor = unit_factor(source.meta.unit_of_measurement, live.meta.unit_of_measurement)
+    source_for_splice = source
+    if data.get("convert_units", True) and factor is not None and factor != 1.0:
+        source_for_splice = scale_snapshot(source, factor)
+        conversion_note = {
+            "from": source.meta.unit_of_measurement,
+            "to": live.meta.unit_of_measurement,
+            "factor": factor,
+        }
+    warnings: list[str] = []
+    if (
+        source.meta.unit_of_measurement
+        and live.meta.unit_of_measurement
+        and source.meta.unit_of_measurement != live.meta.unit_of_measurement
+        and factor is None
+    ):
+        warnings.append(
+            f"unit mismatch {source.meta.unit_of_measurement} -> "
+            f"{live.meta.unit_of_measurement} (no conversion known)"
+        )
+    if (
+        source.meta.state_class
+        and live.meta.state_class
+        and source.meta.state_class != live.meta.state_class
+    ):
+        warnings.append(
+            f"state_class mismatch {source.meta.state_class} -> {live.meta.state_class}"
+        )
+
     spliced = splice_snapshots(
-        source,
+        source_for_splice,
         live,
         start=window.start,
         end=window.end,
@@ -487,7 +612,7 @@ async def async_handle_splice(hass: Any, call: Any) -> dict[str, Any]:
         action="splice",
         entity_id=target,
         expected=spliced.snapshot,
-        change="update" if live.states or live.statistics else "create",
+        change="update" if (live.states or live.statistics or live.short_term) else "create",
         dry_run=dry_run,
         change_reason=data.get("change_reason", ""),
     )
@@ -503,8 +628,12 @@ async def async_handle_splice(hass: Any, call: Any) -> dict[str, Any]:
         "dropped_target_states": spliced.dropped_target_states,
         "dropped_target_statistics": spliced.dropped_target_statistics,
         "diff": preview,
+        "unit_conversion": conversion_note,
+        "warnings": list(plan_warnings := (list(plan.warnings) + warnings)),
     }
+    plan = replace(plan, warnings=tuple(plan_warnings))
 
+    pre_snapshot_id = await _pre_snapshot(hass, live) if not dry_run and confirm_write else None
     receipt = None
     if not dry_run and confirm_write:
         try:
@@ -516,9 +645,18 @@ async def async_handle_splice(hass: Any, call: Any) -> dict[str, Any]:
                     receipt,
                     restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
                 )
+            extra["post_mutation"] = await _post_mutation(hass, plan.entity_id)
         except RestoreConflictError as err:
             raise _validation_error(str(err)) from err
-    return await _finish_mutation(hass, plan, receipt=receipt, extra=extra)
+    if receipt is not None:
+        extra["sum_shift"] = receipt.sum_shift
+    return await _finish_mutation(
+        hass,
+        plan,
+        receipt=receipt,
+        extra=extra,
+        pre_snapshot_id=pre_snapshot_id,
+    )
 
 
 async def async_handle_sanitize(hass: Any, call: Any) -> dict[str, Any]:
@@ -535,6 +673,9 @@ async def async_handle_sanitize(hass: Any, call: Any) -> dict[str, Any]:
         remove_dropouts=bool(data.get("remove_dropouts", False)),
         scale=None if data.get("scale") is None else float(data["scale"]),
         recalibrate_sum=bool(data.get("recalibrate_sum", False)),
+        downsample_seconds=(
+            None if data.get("downsample_seconds") is None else int(data["downsample_seconds"])
+        ),
     )
     if options.spike_replacement not in ("drop", "interpolate"):
         raise _validation_error("spike_replacement must be 'drop' or 'interpolate'")
@@ -557,9 +698,11 @@ async def async_handle_sanitize(hass: Any, call: Any) -> dict[str, Any]:
         "scaled_states": sanitized.scaled_states,
         "scaled_statistics": sanitized.scaled_statistics,
         "recalibrated": sanitized.recalibrated,
+        "downsampled": sanitized.downsampled,
         "diff": asdict(diff_snapshots(live, sanitized.snapshot)),
     }
 
+    pre_snapshot_id = await _pre_snapshot(hass, live) if not dry_run and confirm_write else None
     receipt = None
     if not dry_run and confirm_write:
         receipt = await recorder_executor(hass)(
@@ -570,7 +713,14 @@ async def async_handle_sanitize(hass: Any, call: Any) -> dict[str, Any]:
                 receipt,
                 restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
             )
-    return await _finish_mutation(hass, plan, receipt=receipt, extra=extra)
+        extra["post_mutation"] = await _post_mutation(hass, plan.entity_id)
+    return await _finish_mutation(
+        hass,
+        plan,
+        receipt=receipt,
+        extra=extra,
+        pre_snapshot_id=pre_snapshot_id,
+    )
 
 
 async def async_handle_analyze(hass: Any, call: Any) -> dict[str, Any]:
@@ -583,6 +733,43 @@ async def async_handle_analyze(hass: Any, call: Any) -> dict[str, Any]:
     )
     report = analyze_snapshot(snapshot, gap_factor=float(data.get("gap_factor", 3.0)))
     report["snapshot_hash"] = snapshot_hash(snapshot)
+    try:
+        reader = SqliteRecorderReader(hass)
+        report["database"] = await recorder_executor(hass)(
+            reader.fetch_footprint,
+            entity_id,
+            data.get("statistic_id") or entity_id,
+        )
+    except Exception:  # pragma: no cover - HA runtime only
+        report["database"] = {}
+    components = getattr(getattr(hass, "config", None), "components", ())
+    report["external_sinks"] = [
+        component for component in ("influxdb", "prometheus") if component in components
+    ]
+    energy_refs: list[str] = []
+    try:
+        from copy import deepcopy  # noqa: PLC0415
+
+        from homeassistant.components.energy.data import (  # noqa: PLC0415
+            async_get_manager,
+        )
+
+        manager = await async_get_manager(hass)
+        energy_data = manager.data or {}
+        target_id = data.get("statistic_id") or entity_id
+        for section in (
+            "energy_sources",
+            "device_consumption",
+            "device_consumption_water",
+        ):
+            section_data = deepcopy(energy_data.get(section, []))
+            energy_refs.extend(
+                f"{section}:{path}"
+                for path in _replace_statistic_ids(section_data, target_id, target_id, section)
+            )
+    except Exception:  # pragma: no cover - HA runtime only
+        pass
+    report["energy_dashboard"] = energy_refs
     return report
 
 
@@ -750,6 +937,156 @@ def _progress(hass: Any, payload: dict[str, Any]) -> None:
         pass
 
 
+async def async_handle_commit_sandbox(hass: Any, call: Any) -> dict[str, Any]:
+    """Commit a sandbox timeline back onto a target entity."""
+    data = dict(call.data)
+    dry_run = bool(data.get("dry_run", True))
+    confirm_write = bool(data.get("confirm_write", False))
+    strategy = data.get("strategy", "overwrite")
+    if strategy not in ("gap_fill", "overwrite", "additive"):
+        raise _validation_error(f"unknown strategy {strategy!r}")
+    target: str = data["entity_id"]
+
+    store = SnapshotStore(_blob_dir(hass))
+    if data.get("snapshot_id"):
+        try:
+            source = await hass.async_add_executor_job(store.load, data["snapshot_id"])
+        except FileNotFoundError as err:
+            raise _validation_error(f"unknown snapshot_id {data['snapshot_id']!r}") from err
+        window = source.window
+    elif data.get("sandbox_entity_id"):
+        window = _window_from_call(data)
+        source = await _load_live_snapshot(
+            hass, data["sandbox_entity_id"], window, statistic_id=data.get("statistic_id")
+        )
+    else:
+        raise _validation_error("commit_sandbox needs snapshot_id or sandbox_entity_id")
+
+    live = await _load_live_snapshot(hass, target, window, statistic_id=data.get("statistic_id"))
+    merged = splice_snapshots(
+        source,
+        live,
+        start=window.start,
+        end=window.end,
+        strategy=strategy,
+    ).snapshot
+    plan = Plan(
+        action="splice",
+        entity_id=target,
+        expected=merged,
+        change="update" if (live.states or live.statistics or live.short_term) else "create",
+        dry_run=dry_run,
+        change_reason=data.get("change_reason", ""),
+    )
+    extra = {
+        "strategy": strategy,
+        "sandbox_entity_id": data.get("sandbox_entity_id"),
+        "diff": asdict(diff_snapshots(live, merged)),
+    }
+    pre_snapshot_id = None
+    receipt = None
+    if not dry_run and confirm_write:
+        pre_snapshot_id = await _pre_snapshot(hass, live)
+        receipt = await recorder_executor(hass)(apply_replace, hass, merged, target, True)
+        extra["post_mutation"] = await _post_mutation(hass, target)
+        if data.get("remove_source") and data.get("sandbox_entity_id"):
+            sandbox_id = str(data["sandbox_entity_id"])
+            await async_remove_runtime_entity(hass, sandbox_id)
+            remove_registry_entry(hass, sandbox_id)
+            await async_purge_entity(hass, sandbox_id)
+            extra["source_removed"] = True
+    return await _finish_mutation(
+        hass,
+        plan,
+        receipt=receipt,
+        extra=extra,
+        pre_snapshot_id=pre_snapshot_id,
+    )
+
+
+def _replace_statistic_ids(payload: Any, source: str, target: str, path: str = "") -> list[str]:
+    """Recursively replace exact statistic ids; returns the changed paths."""
+    changed: list[str] = []
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            child = f"{path}.{key}" if path else str(key)
+            if isinstance(value, str) and value == source:
+                payload[key] = target
+                changed.append(child)
+            elif isinstance(value, (dict, list)):
+                changed.extend(_replace_statistic_ids(value, source, target, child))
+    elif isinstance(payload, list):
+        for index, value in enumerate(payload):
+            child = f"{path}[{index}]"
+            if isinstance(value, str) and value == source:
+                payload[index] = target
+                changed.append(child)
+            elif isinstance(value, (dict, list)):
+                changed.extend(_replace_statistic_ids(value, source, target, child))
+    return changed
+
+
+async def async_handle_energy_swap(hass: Any, call: Any) -> dict[str, Any]:
+    """Swap a statistic id inside the Energy Dashboard preferences."""
+    from copy import deepcopy  # noqa: PLC0415
+
+    data = dict(call.data)
+    source = data["from_statistic_id"]
+    target = data["to_statistic_id"]
+    dry_run = bool(data.get("dry_run", True))
+    confirm_write = bool(data.get("confirm_write", False))
+    if source == target:
+        raise _validation_error("from_statistic_id and to_statistic_id are identical")
+    try:
+        from homeassistant.components.energy.data import (  # noqa: PLC0415
+            async_get_manager,
+        )
+
+        manager = await async_get_manager(hass)
+    except Exception as err:  # pragma: no cover - HA runtime only
+        raise _validation_error(f"energy dashboard unavailable: {err}") from err
+
+    current = deepcopy(manager.data or {})
+    changed = _replace_statistic_ids(current, source, target)
+    response = {
+        "from_statistic_id": source,
+        "to_statistic_id": target,
+        "changed": len(changed),
+        "changed_paths": changed,
+        "dry_run": dry_run,
+        "recorder_written": False,
+    }
+    if dry_run or not confirm_write:
+        return response
+
+    await manager.async_update(current)
+    response["recorder_written"] = True
+    return response
+
+
+async def async_handle_operations(hass: Any, call: Any) -> dict[str, Any]:
+    """List receipts, journal entries and snapshots (the undo/version view)."""
+    data = dict(call.data)
+    entity_id = data.get("entity_id")
+    limit = max(1, min(int(data.get("limit", 100)), 500))
+
+    receipts = await hass.async_add_executor_job(ReceiptStore(_storage_dir(hass)).all)
+    journal = await hass.async_add_executor_job(FileJournal(_storage_dir(hass)).read)
+    snapshots = await hass.async_add_executor_job(SnapshotIndex(_storage_dir(hass)).all)
+
+    if entity_id:
+        receipts = [item for item in receipts if item.entity_id == entity_id]
+        journal = [item for item in journal if item.get("entity_id") == entity_id]
+        snapshots = [item for item in snapshots if item.entity_id == entity_id]
+
+    return {
+        "entity_id": entity_id,
+        "receipts": [item.as_dict() for item in receipts[-limit:]],
+        "journal": journal[-limit:],
+        "snapshots": [item.as_dict() for item in snapshots[-limit:]],
+    }
+
+
 def _validation_error(message: str) -> Exception:
     from homeassistant.exceptions import ServiceValidationError  # noqa: PLC0415
 
@@ -775,6 +1112,8 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("entity_id"): str,
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
+                vol.Optional("strategy", default="strict"): str,
+                vol.Optional("write_state", default=True): bool,
                 vol.Optional("change_reason", default=""): str,
             }
         ),
@@ -792,6 +1131,7 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("end"): str,
                 vol.Optional("statistic_id"): str,
                 vol.Optional("strategy", default="gap_fill"): str,
+                vol.Optional("convert_units", default=True): bool,
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
                 vol.Optional("write_state", default=False): bool,
@@ -810,6 +1150,7 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("remove_dropouts", default=False): bool,
                 vol.Optional("scale"): float,
                 vol.Optional("recalibrate_sum", default=False): bool,
+                vol.Optional("downsample_seconds"): int,
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
                 vol.Optional("write_state", default=False): bool,
@@ -837,6 +1178,35 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
                 vol.Optional("change_reason", default=""): str,
+            }
+        ),
+        SERVICE_COMMIT_SANDBOX: vol.Schema(
+            {
+                vol.Required("entity_id"): str,
+                vol.Optional("snapshot_id"): str,
+                vol.Optional("sandbox_entity_id"): str,
+                vol.Optional("start"): str,
+                vol.Optional("end"): str,
+                vol.Optional("statistic_id"): str,
+                vol.Optional("strategy", default="overwrite"): str,
+                vol.Optional("remove_source", default=False): bool,
+                vol.Optional("dry_run", default=True): bool,
+                vol.Optional("confirm_write", default=False): bool,
+                vol.Optional("change_reason", default=""): str,
+            }
+        ),
+        SERVICE_OPERATIONS: vol.Schema(
+            {
+                vol.Optional("entity_id"): str,
+                vol.Optional("limit", default=100): int,
+            }
+        ),
+        SERVICE_ENERGY_SWAP: vol.Schema(
+            {
+                vol.Required("from_statistic_id"): str,
+                vol.Required("to_statistic_id"): str,
+                vol.Optional("dry_run", default=True): bool,
+                vol.Optional("confirm_write", default=False): bool,
             }
         ),
         SERVICE_SIMULATE: vol.Schema(
@@ -874,6 +1244,9 @@ async def async_register_services(hass: Any) -> None:
         SERVICE_SANITIZE: async_handle_sanitize,
         SERVICE_ANALYZE: async_handle_analyze,
         SERVICE_CLONE: async_handle_clone,
+        SERVICE_COMMIT_SANDBOX: async_handle_commit_sandbox,
+        SERVICE_ENERGY_SWAP: async_handle_energy_swap,
+        SERVICE_OPERATIONS: async_handle_operations,
         SERVICE_SIMULATE: async_handle_simulate,
     }
     for service, schema in _schemas().items():

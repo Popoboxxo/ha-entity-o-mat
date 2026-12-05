@@ -51,6 +51,7 @@ class RestoreReceipt:
     state_row_ids: tuple[int, ...] = ()
     attribute_row_ids: tuple[int, ...] = ()
     statistics_row_ids: tuple[int, ...] = ()
+    short_term_row_ids: tuple[int, ...] = ()
     states_meta_id: int | None = None
     states_meta_created: bool = False
     statistics_meta_id: int | None = None
@@ -60,6 +61,9 @@ class RestoreReceipt:
     registry_created: bool = False
     removed_states: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     removed_statistics: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    removed_short_term: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    sum_shift: float = 0.0
+    sum_shift_from_ts: str | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> dict[str, Any]:
@@ -73,6 +77,7 @@ class RestoreReceipt:
             "state_row_ids": list(self.state_row_ids),
             "attribute_row_ids": list(self.attribute_row_ids),
             "statistics_row_ids": list(self.statistics_row_ids),
+            "short_term_row_ids": list(self.short_term_row_ids),
             "states_meta_id": self.states_meta_id,
             "states_meta_created": self.states_meta_created,
             "statistics_meta_id": self.statistics_meta_id,
@@ -82,6 +87,9 @@ class RestoreReceipt:
             "registry_created": self.registry_created,
             "removed_states": list(self.removed_states),
             "removed_statistics": list(self.removed_statistics),
+            "removed_short_term": list(self.removed_short_term),
+            "sum_shift": self.sum_shift,
+            "sum_shift_from_ts": self.sum_shift_from_ts,
             "warnings": list(self.warnings),
         }
 
@@ -96,6 +104,7 @@ class RestoreReceipt:
             state_row_ids=tuple(payload.get("state_row_ids", ())),
             attribute_row_ids=tuple(payload.get("attribute_row_ids", ())),
             statistics_row_ids=tuple(payload.get("statistics_row_ids", ())),
+            short_term_row_ids=tuple(payload.get("short_term_row_ids", ())),
             states_meta_id=payload.get("states_meta_id"),
             states_meta_created=bool(payload.get("states_meta_created", False)),
             statistics_meta_id=payload.get("statistics_meta_id"),
@@ -105,6 +114,9 @@ class RestoreReceipt:
             registry_created=bool(payload.get("registry_created", False)),
             removed_states=tuple(payload.get("removed_states", ())),
             removed_statistics=tuple(payload.get("removed_statistics", ())),
+            removed_short_term=tuple(payload.get("removed_short_term", ())),
+            sum_shift=float(payload.get("sum_shift", 0.0) or 0.0),
+            sum_shift_from_ts=payload.get("sum_shift_from_ts"),
             warnings=tuple(payload.get("warnings", ())),
         )
 
@@ -160,6 +172,14 @@ def _models() -> tuple[Any, Any, Any, Any, Any]:
     return States, StateAttributes, StatesMeta, Statistics, StatisticsMeta
 
 
+def _short_term_model() -> Any:
+    from homeassistant.components.recorder.db_schema import (  # noqa: PLC0415
+        StatisticsShortTerm,
+    )
+
+    return StatisticsShortTerm
+
+
 def _session(hass: Any) -> Any:
     from homeassistant.helpers.recorder import session_scope  # noqa: PLC0415
 
@@ -207,7 +227,9 @@ def _create_statistics_meta(session: Any, snapshot: Snapshot, statistic_id: str)
 
     _, _, _, _, StatisticsMeta = _models()
     meta = snapshot.statistics_meta[0] if snapshot.statistics_meta else None
-    has_mean = any(row.mean is not None for row in snapshot.statistics)
+    has_mean = any(row.mean is not None for row in snapshot.statistics) or any(
+        row.mean is not None for row in snapshot.short_term
+    )
     meta_row = StatisticsMeta(
         statistic_id=statistic_id,
         source=None,
@@ -229,10 +251,12 @@ def _insert_snapshot_rows(
 ) -> tuple[list[int], list[int], list[int]]:
     """Insert the normalized rows; returns (state_ids, attr_ids, stat_ids)."""
     States, StateAttributes, _, Statistics, _ = _models()
+    StatisticsShortTerm = _short_term_model()
     now_ts = datetime.now(tz=UTC).timestamp()
     state_ids: list[int] = []
     attribute_ids: list[int] = []
     statistics_ids: list[int] = []
+    short_term_ids: list[int] = []
 
     attribute_cache: dict[str, int] = {}
     for record in snapshot.states:
@@ -276,8 +300,23 @@ def _insert_snapshot_rows(
             session.add(row)
             session.flush()
             statistics_ids.append(row.id)
+        for statistic in snapshot.short_term:
+            row = StatisticsShortTerm(
+                metadata_id=statistics_meta_id,
+                created_ts=now_ts,
+                start_ts=_epoch(statistic.ts),
+                mean=statistic.mean,
+                min=statistic.min,
+                max=statistic.max,
+                state=statistic.state,
+                sum=statistic.sum,
+                mean_weight=statistic.mean_weight,
+            )
+            session.add(row)
+            session.flush()
+            short_term_ids.append(row.id)
 
-    return state_ids, attribute_ids, statistics_ids
+    return state_ids, attribute_ids, statistics_ids, short_term_ids
 
 
 def apply_snapshot(
@@ -316,10 +355,11 @@ def apply_snapshot(
 
         statistics_meta: Any = None
         statistics_meta_created = False
-        if snapshot.statistics:
+        if snapshot.statistics or snapshot.short_term:
             statistics_meta, statistics_meta_created = _get_or_create_statistics_meta(
                 session, snapshot, target
             )
+            StatisticsShortTerm = _short_term_model()
             existing = session.execute(
                 select(func.count())
                 .select_from(Statistics)
@@ -329,6 +369,15 @@ def apply_snapshot(
                     Statistics.start_ts <= end_ts,
                 )
             ).scalar_one()
+            existing += session.execute(
+                select(func.count())
+                .select_from(StatisticsShortTerm)
+                .where(
+                    StatisticsShortTerm.metadata_id == statistics_meta.id,
+                    StatisticsShortTerm.start_ts >= start_ts,
+                    StatisticsShortTerm.start_ts <= end_ts,
+                )
+            ).scalar_one()
             if existing:
                 raise RestoreConflictError(
                     f"{target} already has {existing} statistics rows in "
@@ -336,7 +385,12 @@ def apply_snapshot(
                     "choose another target entity or a window without data"
                 )
 
-        state_ids, attribute_ids, statistics_ids = _insert_snapshot_rows(
+        (
+            state_ids,
+            attribute_ids,
+            statistics_ids,
+            short_term_ids,
+        ) = _insert_snapshot_rows(
             session,
             snapshot,
             states_meta.metadata_id,
@@ -355,6 +409,7 @@ def apply_snapshot(
         state_row_ids=tuple(state_ids),
         attribute_row_ids=tuple(attribute_ids),
         statistics_row_ids=tuple(statistics_ids),
+        short_term_row_ids=tuple(short_term_ids),
         states_meta_id=states_meta_id,
         states_meta_created=states_meta_created,
         statistics_meta_id=statistics_meta_id,
@@ -377,19 +432,21 @@ def apply_replace(
     from sqlalchemy import delete, select  # noqa: PLC0415
 
     States, StateAttributes, _, Statistics, _ = _models()
+    StatisticsShortTerm = _short_term_model()
     target = entity_id or desired.entity_id
     start_ts = _epoch(desired.window.start)
     end_ts = _epoch(desired.window.end)
 
     removed_states: list[dict[str, Any]] = []
     removed_statistics: list[dict[str, Any]] = []
+    removed_short_term: list[dict[str, Any]] = []
     deleted_attribute_ids: set[int] = set()
 
     with _WRITE_LOCK, _session(hass) as session:
         states_meta, states_meta_created = _get_or_create_states_meta(session, target)
         statistics_meta: Any = None
         statistics_meta_created = False
-        if desired.statistics:
+        if desired.statistics or desired.short_term:
             statistics_meta, statistics_meta_created = _get_or_create_statistics_meta(
                 session, desired, target
             )
@@ -473,6 +530,45 @@ def apply_replace(
                 )
                 session.flush()
 
+        if statistics_meta is not None and not statistics_meta_created:
+            rows = session.execute(
+                select(
+                    StatisticsShortTerm.id,
+                    StatisticsShortTerm.start_ts,
+                    StatisticsShortTerm.mean,
+                    StatisticsShortTerm.min,
+                    StatisticsShortTerm.max,
+                    StatisticsShortTerm.state,
+                    StatisticsShortTerm.sum,
+                )
+                .where(
+                    StatisticsShortTerm.metadata_id == statistics_meta.id,
+                    StatisticsShortTerm.start_ts >= start_ts,
+                    StatisticsShortTerm.start_ts <= end_ts,
+                )
+                .order_by(StatisticsShortTerm.start_ts)
+            ).all()
+            for row in rows:
+                removed_short_term.append(
+                    {
+                        "ts": to_iso_z(row.start_ts),
+                        "mean": row.mean,
+                        "min": row.min,
+                        "max": row.max,
+                        "state": row.state,
+                        "sum": row.sum,
+                    }
+                )
+            if rows:
+                session.execute(
+                    delete(StatisticsShortTerm).where(
+                        StatisticsShortTerm.metadata_id == statistics_meta.id,
+                        StatisticsShortTerm.start_ts >= start_ts,
+                        StatisticsShortTerm.start_ts <= end_ts,
+                    )
+                )
+                session.flush()
+
         # Drop attributes that no longer belong to any state row.
         if deleted_attribute_ids:
             session.execute(
@@ -485,7 +581,12 @@ def apply_replace(
             )
             session.flush()
 
-        state_ids, attribute_ids, statistics_ids = _insert_snapshot_rows(
+        (
+            state_ids,
+            attribute_ids,
+            statistics_ids,
+            short_term_ids,
+        ) = _insert_snapshot_rows(
             session,
             desired,
             states_meta.metadata_id,
@@ -493,6 +594,31 @@ def apply_replace(
         )
         states_meta_id = states_meta.metadata_id
         statistics_meta_id = None if statistics_meta is None else statistics_meta.id
+
+        # Propagate the sum delta to every later statistics row (the killer
+        # feature): if the window's last sum changed, all following sums shift.
+        sum_shift = 0.0
+        sum_shift_from_ts = None
+        has_sum = bool(getattr(statistics_meta, "has_sum", False))
+        old_last_sum = removed_statistics[-1].get("sum") if removed_statistics else 0.0
+        new_last_sum = desired.statistics[-1].sum if desired.statistics else None
+        if (
+            has_sum
+            and new_last_sum is not None
+            and old_last_sum is not None
+            and statistics_meta_id is not None
+        ):
+            sum_shift = float(new_last_sum) - float(old_last_sum)
+            if sum_shift:
+                sum_shift_from_ts = desired.window.end
+                _shift_following_sums(session, Statistics, statistics_meta_id, end_ts, sum_shift)
+                _shift_following_sums(
+                    session,
+                    StatisticsShortTerm,
+                    statistics_meta_id,
+                    end_ts,
+                    sum_shift,
+                )
 
     return RestoreReceipt(
         receipt_id=_make_receipt_id(target, snapshot_hash_of(desired)),
@@ -503,6 +629,7 @@ def apply_replace(
         state_row_ids=tuple(state_ids),
         attribute_row_ids=tuple(attribute_ids),
         statistics_row_ids=tuple(statistics_ids),
+        short_term_row_ids=tuple(short_term_ids),
         states_meta_id=states_meta_id,
         states_meta_created=states_meta_created,
         statistics_meta_id=statistics_meta_id,
@@ -510,6 +637,9 @@ def apply_replace(
         restored_state=False,
         removed_states=tuple(removed_states),
         removed_statistics=tuple(removed_statistics),
+        removed_short_term=tuple(removed_short_term),
+        sum_shift=sum_shift,
+        sum_shift_from_ts=sum_shift_from_ts,
     )
 
 
@@ -518,11 +648,18 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
     from sqlalchemy import delete, func, select  # noqa: PLC0415
 
     States, StateAttributes, StatesMeta, Statistics, StatisticsMeta = _models()
+    StatisticsShortTerm = _short_term_model()
 
     with _WRITE_LOCK, _session(hass) as session:
         deleted_states = _delete_ids(session, States, States.state_id, receipt.state_row_ids)
         deleted_statistics = _delete_ids(
             session, Statistics, Statistics.id, receipt.statistics_row_ids
+        )
+        deleted_statistics += _delete_ids(
+            session,
+            StatisticsShortTerm,
+            StatisticsShortTerm.id,
+            receipt.short_term_row_ids,
         )
         deleted_attributes = _delete_ids(
             session,
@@ -559,6 +696,26 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
             restored_statistics = _reinsert_statistics(
                 session, statistics_meta_id, receipt.removed_statistics
             )
+        if receipt.removed_short_term and statistics_meta_id is not None:
+            restored_statistics += _reinsert_statistics(
+                session,
+                statistics_meta_id,
+                receipt.removed_short_term,
+                model=StatisticsShortTerm,
+            )
+
+        if receipt.sum_shift and receipt.sum_shift_from_ts and statistics_meta_id is not None:
+            shift_from_ts = _epoch(receipt.sum_shift_from_ts)
+            _shift_following_sums(
+                session, Statistics, statistics_meta_id, shift_from_ts, -receipt.sum_shift
+            )
+            _shift_following_sums(
+                session,
+                StatisticsShortTerm,
+                statistics_meta_id,
+                shift_from_ts,
+                -receipt.sum_shift,
+            )
 
         removed_states_meta = states_meta_removed_by_purge
         if not removed_states_meta and receipt.states_meta_created and states_meta_id is not None:
@@ -583,6 +740,12 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
                 .where(Statistics.metadata_id == statistics_meta_id)
             ).scalar_one()
             if not references:
+                references = session.execute(
+                    select(func.count())
+                    .select_from(StatisticsShortTerm)
+                    .where(StatisticsShortTerm.metadata_id == statistics_meta_id)
+                ).scalar_one()
+            if not references:
                 result = session.execute(
                     delete(StatisticsMeta).where(StatisticsMeta.id == statistics_meta_id)
                 )
@@ -600,6 +763,18 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
         restored_states=restored_states,
         restored_statistics=restored_statistics,
         removed_registry_entry=removed_registry_entry,
+    )
+
+
+def _shift_following_sums(
+    session: Any, model: Any, metadata_id: int, from_ts: float, delta: float
+) -> None:
+    from sqlalchemy import func, update  # noqa: PLC0415
+
+    session.execute(
+        update(model)
+        .where(model.metadata_id == metadata_id, model.start_ts > from_ts)
+        .values(sum=func.coalesce(model.sum, 0.0) + delta)
     )
 
 
@@ -659,14 +834,19 @@ def _reinsert_states(session: Any, states_meta_id: int, rows: tuple[dict[str, An
 
 
 def _reinsert_statistics(
-    session: Any, statistics_meta_id: int, rows: tuple[dict[str, Any], ...]
+    session: Any,
+    statistics_meta_id: int,
+    rows: tuple[dict[str, Any], ...],
+    *,
+    model: Any = None,
 ) -> int:
-    _, _, _, Statistics, _ = _models()
+    if model is None:
+        _, _, _, model, _ = _models()
     now_ts = datetime.now(tz=UTC).timestamp()
     count = 0
     for row in rows:
         session.add(
-            Statistics(
+            model(
                 metadata_id=statistics_meta_id,
                 created_ts=now_ts,
                 start_ts=_epoch(row["ts"]),
@@ -770,6 +950,11 @@ def count_entity_rows(hass: Any, entity_id: str) -> tuple[int, int]:
                 select(func.count())
                 .select_from(Statistics)
                 .where(Statistics.metadata_id == statistics_meta_id)
+            ).scalar_one()
+            statistics_rows += session.execute(
+                select(func.count())
+                .select_from(_short_term_model())
+                .where(_short_term_model().metadata_id == statistics_meta_id)
             ).scalar_one()
     return int(states), int(statistics_rows)
 

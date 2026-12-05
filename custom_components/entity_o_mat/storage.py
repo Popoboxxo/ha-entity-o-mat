@@ -67,6 +67,7 @@ class SnapshotIndexEntry:
             counts={
                 "states": len(snapshot.states),
                 "statistics": len(snapshot.statistics),
+                "short_term": len(snapshot.short_term),
                 "statistics_meta": len(snapshot.statistics_meta),
             },
         )

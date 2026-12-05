@@ -119,6 +119,9 @@ class SnapshotDiff:
     statistics_added: int = 0
     statistics_removed: int = 0
     statistics_changed: int = 0
+    short_term_added: int = 0
+    short_term_removed: int = 0
+    short_term_changed: int = 0
 
     @property
     def identical(self) -> bool:
@@ -130,6 +133,9 @@ class SnapshotDiff:
                 self.statistics_added,
                 self.statistics_removed,
                 self.statistics_changed,
+                self.short_term_added,
+                self.short_term_removed,
+                self.short_term_changed,
             )
         )
 
@@ -146,6 +152,7 @@ def timeline_to_snapshot(
         window=window,
         states=timeline.states,
         statistics=timeline.statistics,
+        short_term=timeline.short_term,
         statistics_meta=timeline.statistics_meta,
         restore_state=timeline.restore_state,
     )
@@ -247,6 +254,12 @@ def diff_snapshots(left: Snapshot, right: Snapshot) -> SnapshotDiff:
         left_stats, right_stats, lambda a, b: a == b
     )
 
+    left_short = {record.ts: record for record in left.short_term}
+    right_short = {record.ts: record for record in right.short_term}
+    short_added, short_removed, short_changed = _diff_maps(
+        left_short, right_short, lambda a, b: a == b
+    )
+
     return SnapshotDiff(
         entity_id=left.entity_id,
         entity_b=None if left.entity_id == right.entity_id else right.entity_id,
@@ -256,6 +269,9 @@ def diff_snapshots(left: Snapshot, right: Snapshot) -> SnapshotDiff:
         statistics_added=stats_added,
         statistics_removed=stats_removed,
         statistics_changed=stats_changed,
+        short_term_added=short_added,
+        short_term_removed=short_removed,
+        short_term_changed=short_changed,
     )
 
 

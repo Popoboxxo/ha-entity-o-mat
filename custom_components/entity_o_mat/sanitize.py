@@ -26,6 +26,7 @@ class SanitizeOptions:
     remove_dropouts: bool = False
     scale: float | None = None
     recalibrate_sum: bool = False
+    downsample_seconds: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +37,7 @@ class SanitizeResult:
     scaled_states: int
     scaled_statistics: int
     recalibrated: int
+    downsampled: int = 0
 
 
 def _numeric(value: str) -> float | None:
@@ -162,10 +164,15 @@ def sanitize_snapshot(snapshot: Snapshot, options: SanitizeOptions) -> SanitizeR
     """Return a sanitized copy of ``snapshot`` plus change counters."""
     records = list(snapshot.states)
     statistics_rows = list(snapshot.statistics)
+    short_term_rows = list(snapshot.short_term)
     removed_spikes = 0
     removed_dropouts = 0
     scaled_states = 0
     scaled_statistics = 0
+    downsampled = 0
+
+    if options.downsample_seconds and options.downsample_seconds > 0:
+        records, downsampled = _downsample(records, options.downsample_seconds)
 
     if options.remove_spikes:
         spikes = _spike_timestamps(records, options.spike_factor)
@@ -198,29 +205,37 @@ def sanitize_snapshot(snapshot: Snapshot, options: SanitizeOptions) -> SanitizeR
             )
             scaled_states += 1
         records = scaled
-        statistics_rows = [
-            StatisticsRecord(
-                ts=row.ts,
-                mean=None if row.mean is None else row.mean * factor,
-                min=None if row.min is None else row.min * factor,
-                max=None if row.max is None else row.max * factor,
-                state=None if row.state is None else row.state * factor,
-                sum=None if row.sum is None else row.sum * factor,
-                mean_weight=row.mean_weight,
-            )
-            for row in statistics_rows
-        ]
-        scaled_statistics = len(statistics_rows)
+
+        def _scale_rows(rows: list[StatisticsRecord]) -> list[StatisticsRecord]:
+            return [
+                StatisticsRecord(
+                    ts=row.ts,
+                    mean=None if row.mean is None else row.mean * factor,
+                    min=None if row.min is None else row.min * factor,
+                    max=None if row.max is None else row.max * factor,
+                    state=None if row.state is None else row.state * factor,
+                    sum=None if row.sum is None else row.sum * factor,
+                    mean_weight=row.mean_weight,
+                )
+                for row in rows
+            ]
+
+        statistics_rows = _scale_rows(statistics_rows)
+        short_term_rows = _scale_rows(short_term_rows)
+        scaled_statistics = len(statistics_rows) + len(short_term_rows)
 
     recalibrated = 0
     if options.recalibrate_sum:
         statistics_rows, recalibrated = _recalibrate(statistics_rows)
+        short_term_rows, recalibrated_short = _recalibrate(short_term_rows)
+        recalibrated += recalibrated_short
 
     sanitized = Snapshot(
         meta=snapshot.meta,
         window=snapshot.window,
         states=tuple(records),
         statistics=tuple(statistics_rows),
+        short_term=tuple(short_term_rows),
         statistics_meta=snapshot.statistics_meta,
         restore_state=snapshot.restore_state,
     )
@@ -231,7 +246,43 @@ def sanitize_snapshot(snapshot: Snapshot, options: SanitizeOptions) -> SanitizeR
         scaled_states=scaled_states,
         scaled_statistics=scaled_statistics,
         recalibrated=recalibrated,
+        downsampled=downsampled,
     )
+
+
+def _downsample(records: list[StateRecord], interval_s: int) -> tuple[list[StateRecord], int]:
+    """Aggregate states into ``interval_s`` buckets (numeric mean)."""
+    from datetime import UTC, datetime
+
+    from .snapshot import to_iso_z  # noqa: PLC0415
+
+    buckets: dict[int, list[StateRecord]] = {}
+    for record in records:
+        moment = datetime.fromisoformat(record.ts.replace("Z", "+00:00"))
+        key = int(moment.timestamp()) // interval_s * interval_s
+        buckets.setdefault(key, []).append(record)
+
+    result: list[StateRecord] = []
+    for key in sorted(buckets):
+        rows = buckets[key]
+        numeric = [_numeric(row.state) for row in rows]
+        values = [value for value in numeric if value is not None]
+        if values:
+            precision = max(
+                (len(row.state.split(".", 1)[1]) for row in rows if "." in row.state),
+                default=0,
+            )
+            state = f"{sum(values) / len(values):.{precision}f}"
+        else:
+            state = rows[0].state
+        result.append(
+            StateRecord(
+                ts=to_iso_z(datetime.fromtimestamp(key, tz=UTC)),
+                state=state,
+                attributes=rows[0].attributes,
+            )
+        )
+    return result, len(records) - len(result)
 
 
 def infer_state_interval(records: list[StateRecord]) -> float | None:

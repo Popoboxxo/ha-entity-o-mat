@@ -110,6 +110,10 @@ class _FakeReader:
         self.calls.append("statistics")
         return [{"start_ts": EPOCH, "mean": 1.0, "sum": 1.0}]
 
+    def fetch_short_term(self, statistic_id, window):
+        self.calls.append("short_term")
+        return [{"start_ts": EPOCH, "mean": 1.0, "sum": 1.0}]
+
     def fetch_statistics_meta(self, statistic_id):
         self.calls.append("meta")
         return {"statistic_id": statistic_id, "has_sum": True}

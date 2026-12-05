@@ -290,3 +290,108 @@ def test_replace_on_empty_target_is_undone_completely(session_factory) -> None:
     assert outcome.removed_states_meta is True
     assert session.scalar(select(func.count()).select_from(States)) == 0
     assert session.scalar(select(func.count()).select_from(StatesMeta)) == 0
+
+
+def _stats_snapshot(sums: list[tuple[str, float]], *, window: Window) -> Snapshot:
+    return Snapshot(
+        meta=SnapshotMeta(entity_id="sensor.sum", unique_id="u-sum"),
+        window=window,
+        statistics=tuple(
+            StatisticsRecord(ts, mean=value, state=value, sum=value) for ts, value in sums
+        ),
+        short_term=tuple(
+            StatisticsRecord(ts, mean=value, state=value, sum=value) for ts, value in sums
+        ),
+        statistics_meta=(SnapshotStatisticsMeta("sensor.sum", "kWh", has_sum=True, source=None),),
+    )
+
+
+def test_short_term_rows_are_written_and_undone(session_factory) -> None:
+    from homeassistant.components.recorder.db_schema import StatisticsShortTerm
+
+    window = Window("2026-11-01T00:00:00Z", "2026-11-01T06:00:00Z")
+    snapshot = _stats_snapshot(
+        [("2026-11-01T01:00:00Z", 10.0), ("2026-11-01T02:00:00Z", 20.0)],
+        window=window,
+    )
+    hass = _Hass()
+    receipt = apply_snapshot(hass, snapshot, "sensor.sum")
+    session = session_factory
+    assert session.scalar(select(func.count()).select_from(StatisticsShortTerm)) == 2
+    assert len(receipt.short_term_row_ids) == 2
+
+    undo_restore(hass, receipt)
+    assert session.scalar(select(func.count()).select_from(StatisticsShortTerm)) == 0
+
+
+def test_replace_propagates_the_sum_delta_to_later_rows(session_factory) -> None:
+    from homeassistant.components.recorder.db_schema import (
+        Statistics,
+        StatisticsShortTerm,
+    )
+
+    full = Window("2026-11-01T00:00:00Z", "2026-11-01T05:00:00Z")
+    initial = _stats_snapshot(
+        [
+            ("2026-11-01T01:00:00Z", 10.0),
+            ("2026-11-01T02:00:00Z", 20.0),
+            ("2026-11-01T03:00:00Z", 30.0),
+            ("2026-11-01T04:00:00Z", 40.0),
+        ],
+        window=full,
+    )
+    hass = _Hass()
+    apply_snapshot(hass, initial, "sensor.sum")
+
+    edited_window = Window("2026-11-01T00:00:00Z", "2026-11-01T02:00:00Z")
+    edited = _stats_snapshot(
+        [("2026-11-01T01:00:00Z", 10.0), ("2026-11-01T02:00:00Z", 25.0)],
+        window=edited_window,
+    )
+    receipt = apply_replace(hass, edited, "sensor.sum")
+    assert receipt.sum_shift == 5.0
+
+    session = session_factory
+    sums = [row.sum for row in session.query(Statistics).order_by(Statistics.start_ts).all()]
+    assert sums == [10.0, 25.0, 35.0, 45.0]
+    short_sums = [
+        row.sum
+        for row in session.query(StatisticsShortTerm).order_by(StatisticsShortTerm.start_ts).all()
+    ]
+    assert short_sums == [10.0, 25.0, 35.0, 45.0]
+
+    undo_restore(hass, receipt)
+    restored = [row.sum for row in session.query(Statistics).order_by(Statistics.start_ts).all()]
+    assert restored == [10.0, 20.0, 30.0, 40.0]
+
+
+def test_short_term_only_snapshot_creates_meta_and_rows(session_factory) -> None:
+    from homeassistant.components.recorder.db_schema import (
+        Statistics,
+        StatisticsMeta,
+        StatisticsShortTerm,
+    )
+
+    window = Window("2026-11-01T00:00:00Z", "2026-11-01T01:00:00Z")
+    snapshot = Snapshot(
+        meta=SnapshotMeta(entity_id="sensor.short_only", unique_id="u-short"),
+        window=window,
+        short_term=tuple(
+            StatisticsRecord(f"2026-11-01T00:0{minute}:00Z", mean=1.0, state=1.0, sum=None)
+            for minute in (5, 6, 7)
+        ),
+        statistics_meta=(
+            SnapshotStatisticsMeta("sensor.short_only", "kWh", has_sum=False, source=None),
+        ),
+    )
+    hass = _Hass()
+    receipt = apply_snapshot(hass, snapshot, "sensor.short_only")
+    session = session_factory
+    assert session.scalar(select(func.count()).select_from(StatisticsShortTerm)) == 3
+    assert session.scalar(select(func.count()).select_from(Statistics)) == 0
+    assert session.scalar(select(func.count()).select_from(StatisticsMeta)) == 1
+    assert receipt.statistics_meta_id is not None
+
+    undo_restore(hass, receipt)
+    assert session.scalar(select(func.count()).select_from(StatisticsShortTerm)) == 0
+    assert session.scalar(select(func.count()).select_from(StatisticsMeta)) == 0

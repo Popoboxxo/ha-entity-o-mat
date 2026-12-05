@@ -120,3 +120,20 @@ def test_additive_mean_is_weighted() -> None:
     assert row.mean == 17.5
     assert row.mean_weight == 4.0
     assert row.sum == 30.0
+
+
+def test_gap_fill_replaces_unavailable_values() -> None:
+    source = _snapshot("sensor.source", [("2026-11-01T01:00:00Z", "10")], [])
+    target = _snapshot("sensor.target", [("2026-11-01T01:00:00Z", "unavailable")], [])
+    result = splice_snapshots(source, target, strategy="gap_fill")
+    assert result.snapshot.states[0].state == "10"
+    assert result.changed_states == 1
+
+
+def test_unit_factor_knows_power_and_energy() -> None:
+    from custom_components.entity_o_mat.merge import unit_factor
+
+    assert unit_factor("W", "kW") == 0.001
+    assert unit_factor("kWh", "Wh") == 1000.0
+    assert unit_factor("W", "W") == 1.0
+    assert unit_factor("W", "kWh") is None
