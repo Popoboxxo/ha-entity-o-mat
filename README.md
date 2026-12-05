@@ -67,7 +67,7 @@ Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 3. Integration „HA Entity-O-Mat" herunterladen und Home Assistant neu starten
 4. Einstellungen → Geräte & Dienste → Integration hinzufügen → „Entity-O-Mat"
 
-Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.3.0**.
+Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.0.1**.
 
 ## Struktur
 
