@@ -21,12 +21,21 @@ from pathlib import Path
 from typing import Any
 
 from .analysis import analyze_snapshot
+from .clone import (
+    CloneConflictError,
+    CloneIdentity,
+    create_registry_entry,
+    new_identity,
+    remove_registry_entry,
+)
 from .const import (
     DOMAIN,
     SERVICE_ANALYZE,
+    SERVICE_CLONE,
     SERVICE_DIFF,
     SERVICE_RESTORE,
     SERVICE_SANITIZE,
+    SERVICE_SIMULATE,
     SERVICE_SNAPSHOT,
     SERVICE_SPLICE,
     SERVICE_UNDO,
@@ -56,7 +65,23 @@ from .recorder_writer import (
     undo_restore,
 )
 from .sanitize import SanitizeOptions, sanitize_snapshot
-from .snapshot import Snapshot, SnapshotStore, Window, snapshot_hash, to_iso_z
+from .scenario import parse_scenario
+from .simulation import (
+    async_compare,
+    async_start,
+    async_stop,
+    builtin_scenario,
+    list_runs,
+    load_scenario_file,
+)
+from .snapshot import (
+    Snapshot,
+    SnapshotStore,
+    Window,
+    retarget,
+    snapshot_hash,
+    to_iso_z,
+)
 from .storage import (
     FileJournal,
     ReceiptStore,
@@ -464,6 +489,139 @@ async def async_handle_analyze(hass: Any, call: Any) -> dict[str, Any]:
     return report
 
 
+async def async_handle_clone(hass: Any, call: Any) -> dict[str, Any]:
+    """Clone a snapshot into a new entity with its own registry identity."""
+    data = dict(call.data)
+    dry_run = bool(data.get("dry_run", True))
+    confirm_write = bool(data.get("confirm_write", False))
+    target: str = data["entity_id"]
+
+    if data.get("snapshot_id"):
+        store = SnapshotStore(_blob_dir(hass))
+        try:
+            source = await hass.async_add_executor_job(store.load, data["snapshot_id"])
+        except FileNotFoundError as err:
+            raise _validation_error(f"unknown snapshot_id {data['snapshot_id']!r}") from err
+    elif data.get("source_entity_id"):
+        window = _window_from_call(data)
+        source = await _load_live_snapshot(
+            hass,
+            data["source_entity_id"],
+            window,
+            statistic_id=data.get("statistic_id"),
+        )
+    else:
+        raise _validation_error("clone needs snapshot_id or source_entity_id")
+
+    identity = new_identity(source, target, data.get("name"))
+    cloned = retarget(source, target)
+    plan = Plan(
+        action="clone",
+        entity_id=target,
+        expected=cloned,
+        change="create",
+        dry_run=dry_run,
+        change_reason=data.get("change_reason", ""),
+    )
+    extra: dict[str, Any] = {
+        "identity": identity.as_dict(),
+        "source_snapshot_id": data.get("snapshot_id"),
+    }
+
+    if dry_run or not confirm_write:
+        return await _finish_mutation(hass, plan, extra=extra)
+
+    try:
+        created_entity_id = create_registry_entry(hass, source, identity)
+    except CloneConflictError as err:
+        raise _validation_error(str(err)) from err
+
+    try:
+        receipt = await recorder_executor(hass)(
+            apply_snapshot, hass, cloned, created_entity_id, True
+        )
+    except Exception:
+        remove_registry_entry(hass, created_entity_id)
+        raise
+
+    receipt = replace(
+        receipt,
+        registry_entity_id=created_entity_id,
+        registry_created=True,
+    )
+    extra["identity"] = CloneIdentity(
+        entity_id=created_entity_id,
+        unique_id=identity.unique_id,
+        name=identity.name,
+    ).as_dict()
+    return await _finish_mutation(hass, plan, receipt=receipt, extra=extra)
+
+
+async def async_handle_simulate(hass: Any, call: Any) -> dict[str, Any]:
+    """Start, stop, query or score a synthetic simulation run."""
+    data = dict(call.data)
+    action = data.get("action", "query")
+
+    if action == "query":
+        return {"runs": [run.as_dict() for run in list_runs(hass)]}
+
+    if action in ("stop", "compare"):
+        run_id = data.get("run_id")
+        runs = {run.run_id: run for run in list_runs(hass)}
+        if run_id is None:
+            if not runs:
+                raise _validation_error("no simulation run is active")
+            run_id = sorted(runs)[-1]
+        run = runs.get(run_id)
+        if run is None:
+            raise _validation_error(f"unknown simulation run {run_id!r}")
+        if action == "stop":
+            return await async_stop(hass, run_id)
+        return await async_compare(hass, run)
+
+    if action != "start":
+        raise _validation_error(f"unknown simulate action {action!r} (start, stop, query, compare)")
+
+    scenario = _scenario_from_call(hass, data)
+    dry_run = bool(data.get("dry_run", True))
+    confirm_write = bool(data.get("confirm_write", False))
+    write_state = bool(data.get("write_state", True))
+
+    if dry_run or not confirm_write:
+        planned = await async_start(hass, scenario, dry_run=True)
+        response = planned.as_dict()
+        response["recorder_written"] = False
+        response["note"] = WRITE_DISABLED_NOTE
+        return response
+
+    run = await async_start(hass, scenario, dry_run=False, write_state=write_state)
+    response = run.as_dict()
+    response["recorder_written"] = True
+    return response
+
+
+def _scenario_from_call(hass: Any, data: dict[str, Any]) -> Any:
+    from datetime import timedelta  # noqa: PLC0415
+
+    scenario = data.get("scenario")
+    if isinstance(scenario, dict):
+        if not scenario.get("window"):
+            now = datetime.now(tz=UTC)
+            scenario = dict(scenario)
+            scenario["window"] = [
+                to_iso_z(now - timedelta(hours=2)),
+                to_iso_z(now),
+            ]
+        return parse_scenario(scenario)
+    if isinstance(scenario, str):
+        return builtin_scenario(scenario, seed=int(data.get("seed", 42)))
+    if data.get("preset"):
+        return builtin_scenario(str(data["preset"]), seed=int(data.get("seed", 42)))
+    if data.get("scenario_file"):
+        return load_scenario_file(hass, str(data["scenario_file"]))
+    raise _validation_error("simulate start needs a scenario mapping, preset or scenario_file")
+
+
 def _validation_error(message: str) -> Exception:
     from homeassistant.exceptions import ServiceValidationError  # noqa: PLC0415
 
@@ -537,6 +695,33 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("gap_factor", default=3.0): float,
             }
         ),
+        SERVICE_CLONE: vol.Schema(
+            {
+                vol.Required("entity_id"): str,
+                vol.Optional("snapshot_id"): str,
+                vol.Optional("source_entity_id"): str,
+                vol.Optional("start"): str,
+                vol.Optional("end"): str,
+                vol.Optional("statistic_id"): str,
+                vol.Optional("name"): str,
+                vol.Optional("dry_run", default=True): bool,
+                vol.Optional("confirm_write", default=False): bool,
+                vol.Optional("change_reason", default=""): str,
+            }
+        ),
+        SERVICE_SIMULATE: vol.Schema(
+            {
+                vol.Optional("action", default="query"): str,
+                vol.Optional("scenario"): vol.Any(str, dict),
+                vol.Optional("preset"): str,
+                vol.Optional("scenario_file"): str,
+                vol.Optional("seed", default=42): int,
+                vol.Optional("run_id"): str,
+                vol.Optional("dry_run", default=True): bool,
+                vol.Optional("confirm_write", default=False): bool,
+                vol.Optional("write_state", default=True): bool,
+            }
+        ),
         SERVICE_DIFF: vol.Schema(
             {
                 vol.Required("snapshot_a"): str,
@@ -558,6 +743,8 @@ async def async_register_services(hass: Any) -> None:
         SERVICE_SPLICE: async_handle_splice,
         SERVICE_SANITIZE: async_handle_sanitize,
         SERVICE_ANALYZE: async_handle_analyze,
+        SERVICE_CLONE: async_handle_clone,
+        SERVICE_SIMULATE: async_handle_simulate,
     }
     for service, schema in _schemas().items():
         if hass.services.has_service(DOMAIN, service):

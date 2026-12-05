@@ -226,6 +226,94 @@
           "description": "Gap threshold multiple."
         }
       }
+    },
+    "clone": {
+      "name": "Clone",
+      "description": "Clone a snapshot into a new entity with a fresh registry identity.",
+      "fields": {
+        "entity_id": {
+          "name": "New entity",
+          "description": "Target entity id."
+        },
+        "snapshot_id": {
+          "name": "Source snapshot",
+          "description": "Snapshot to clone."
+        },
+        "source_entity_id": {
+          "name": "Or source entity",
+          "description": "Live entity to clone."
+        },
+        "start": {
+          "name": "Window start",
+          "description": "ISO-8601 start."
+        },
+        "end": {
+          "name": "Window end",
+          "description": "ISO-8601 end."
+        },
+        "statistic_id": {
+          "name": "Statistic ID",
+          "description": "Statistics ID if different."
+        },
+        "name": {
+          "name": "Clone name",
+          "description": "Friendly name of the clone."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Preview only."
+        },
+        "confirm_write": {
+          "name": "Confirm registry and recorder write",
+          "description": "Gate for the clone."
+        },
+        "change_reason": {
+          "name": "Change reason",
+          "description": "Journal reason."
+        }
+      }
+    },
+    "simulate": {
+      "name": "Simulate",
+      "description": "Start, stop, query or score a synthetic scenario.",
+      "fields": {
+        "action": {
+          "name": "Action",
+          "description": "start, stop, query or compare."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Built-in scenario name."
+        },
+        "scenario": {
+          "name": "Inline scenario",
+          "description": "Scenario mapping."
+        },
+        "scenario_file": {
+          "name": "Scenario file",
+          "description": "YAML below the config dir."
+        },
+        "seed": {
+          "name": "Seed",
+          "description": "Deterministic seed."
+        },
+        "run_id": {
+          "name": "Run ID",
+          "description": "Run to stop/compare."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Plan only."
+        },
+        "confirm_write": {
+          "name": "Confirm write",
+          "description": "Gate for the write."
+        },
+        "write_state": {
+          "name": "Mirror state machine",
+          "description": "Set the live state too."
+        }
+      }
     }
   }
 }

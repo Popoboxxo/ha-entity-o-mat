@@ -297,3 +297,126 @@ analyze:
           min: 1.1
           max: 20
           step: 0.1
+
+clone:
+  name: Clone
+  description: >-
+    Clone a snapshot into a new entity. Creates a fresh registry entry with a
+    new unique_id, then writes the timeline and mirrors the last state.
+  fields:
+    entity_id:
+      name: New entity
+      description: Target entity id for the clone, e.g. sensor.energy_sandbox.
+      required: true
+      selector:
+        text:
+    snapshot_id:
+      name: Source snapshot
+      description: Content hash of the snapshot to clone.
+      selector:
+        text:
+    source_entity_id:
+      name: Or source entity
+      description: Live entity to snapshot and clone (used when no snapshot_id).
+      selector:
+        entity:
+          multiple: false
+    start:
+      name: Window start
+      description: Only for source_entity_id (default 24 hours ago).
+      selector:
+        text:
+    end:
+      name: Window end
+      description: Only for source_entity_id (default now).
+      selector:
+        text:
+    statistic_id:
+      name: Statistic ID
+      selector:
+        text:
+    name:
+      name: Clone name
+      selector:
+        text:
+    dry_run:
+      name: Dry run
+      default: true
+      selector:
+        boolean:
+    confirm_write:
+      name: Confirm registry and recorder write
+      default: false
+      selector:
+        boolean:
+    change_reason:
+      name: Change reason
+      selector:
+        text:
+
+simulate:
+  name: Simulate
+  description: >-
+    Start, stop, query or score a synthetic entity scenario. Simulated entities
+    use the sim_<scenario>_<run>_ namespace and are always marked.
+  fields:
+    action:
+      name: Action
+      default: query
+      selector:
+        select:
+          options:
+            - start
+            - stop
+            - query
+            - compare
+    preset:
+      name: Preset
+      description: Built-in scenario (firmware_spike, meter_reset, hardware_swap, dst_transition, flapping_sensor, load_test).
+      selector:
+        select:
+          options:
+            - firmware_spike
+            - meter_reset
+            - hardware_swap
+            - dst_transition
+            - flapping_sensor
+            - load_test
+    scenario:
+      name: Inline scenario
+      description: Scenario mapping (same shape as the YAML files).
+      selector:
+        object:
+    scenario_file:
+      name: Scenario file
+      description: YAML file below <config>/entity_o_mat/scenarios/.
+      selector:
+        text:
+    seed:
+      name: Seed
+      default: 42
+      selector:
+        number:
+          min: 0
+          max: 4294967295
+          step: 1
+    run_id:
+      name: Run ID
+      description: Required for stop/compare (defaults to the newest run).
+      selector:
+        text:
+    dry_run:
+      name: Dry run
+      default: true
+      selector:
+        boolean:
+    confirm_write:
+      name: Confirm write
+      default: false
+      selector:
+        boolean:
+    write_state:
+      name: Mirror state machine
+      default: true
+      selector:
+        boolean:

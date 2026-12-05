@@ -27,7 +27,9 @@ from .snapshot import (
     to_iso_z,
 )
 
-Action = Literal["snapshot", "restore", "diff", "analyze", "splice", "sanitize", "undo"]
+Action = Literal[
+    "snapshot", "restore", "diff", "analyze", "splice", "sanitize", "undo", "clone", "simulate"
+]
 ChangeKind = Literal["noop", "create", "update", "replace"]
 
 

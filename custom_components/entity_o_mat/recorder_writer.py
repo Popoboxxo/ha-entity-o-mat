@@ -715,3 +715,60 @@ def snapshot_hash_of(snapshot: Snapshot) -> str:
     from .snapshot import snapshot_hash  # noqa: PLC0415
 
     return snapshot_hash(snapshot)
+
+
+def delete_entity_data(hass: Any, entity_id: str) -> tuple[int, int]:
+    """Remove every recorder row of an entity (simulation cleanup).
+
+    Unlike ``undo_restore`` this is a deliberate purge and does not keep a
+    receipt; the simulator journals the start/stop operation instead.
+    """
+    from sqlalchemy import delete, select  # noqa: PLC0415
+
+    States, StateAttributes, StatesMeta, Statistics, StatisticsMeta = _models()
+    states_meta_id = None
+    statistics_meta_id = None
+    deleted_states = deleted_statistics = 0
+
+    with _WRITE_LOCK, _session(hass) as session:
+        row = session.execute(
+            select(StatesMeta.metadata_id).where(StatesMeta.entity_id == entity_id)
+        ).scalar_one_or_none()
+        if row is not None:
+            states_meta_id = int(row)
+            attributes = (
+                session.execute(
+                    select(States.attributes_id).where(
+                        States.metadata_id == states_meta_id,
+                        States.attributes_id.is_not(None),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            result = session.execute(delete(States).where(States.metadata_id == states_meta_id))
+            deleted_states = result.rowcount or 0
+            session.execute(delete(StatesMeta).where(StatesMeta.metadata_id == states_meta_id))
+            if attributes:
+                session.execute(
+                    delete(StateAttributes).where(
+                        StateAttributes.attributes_id.in_(attributes),
+                        StateAttributes.attributes_id.not_in(
+                            select(States.attributes_id).where(States.attributes_id.is_not(None))
+                        ),
+                    )
+                )
+            session.flush()
+
+        row = session.execute(
+            select(StatisticsMeta.id).where(StatisticsMeta.statistic_id == entity_id)
+        ).scalar_one_or_none()
+        if row is not None:
+            statistics_meta_id = int(row)
+            result = session.execute(
+                delete(Statistics).where(Statistics.metadata_id == statistics_meta_id)
+            )
+            deleted_statistics = result.rowcount or 0
+            session.execute(delete(StatisticsMeta).where(StatisticsMeta.id == statistics_meta_id))
+
+    return deleted_states, deleted_statistics
