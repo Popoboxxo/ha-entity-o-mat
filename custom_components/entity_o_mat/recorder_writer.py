@@ -368,10 +368,13 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
                 .where(States.metadata_id == receipt.states_meta_id)
             ).scalar_one()
             if not references:
-                session.execute(
+                result = session.execute(
                     delete(StatesMeta).where(StatesMeta.metadata_id == receipt.states_meta_id)
                 )
-                removed_states_meta = True
+                # Report only a row this call actually removed: a repeated undo
+                # finds the metadata already gone and must not claim it deleted
+                # something.
+                removed_states_meta = (result.rowcount or 0) > 0
 
         removed_statistics_meta = False
         if receipt.statistics_meta_created and receipt.statistics_meta_id is not None:
@@ -381,10 +384,10 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
                 .where(Statistics.metadata_id == receipt.statistics_meta_id)
             ).scalar_one()
             if not references:
-                session.execute(
+                result = session.execute(
                     delete(StatisticsMeta).where(StatisticsMeta.id == receipt.statistics_meta_id)
                 )
-                removed_statistics_meta = True
+                removed_statistics_meta = (result.rowcount or 0) > 0
 
     if receipt.restored_state:
         try:
