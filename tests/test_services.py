@@ -9,8 +9,10 @@ from custom_components.entity_o_mat import services as svc
 from custom_components.entity_o_mat.recorder_adapter import EntityTimeline
 from custom_components.entity_o_mat.simulator import SensorSpec, generate_sensor
 from custom_components.entity_o_mat.snapshot import (
+    Snapshot,
     SnapshotMeta,
     SnapshotStatisticsMeta,
+    StateRecord,
     StatisticsRecord,
     Window,
 )
@@ -260,3 +262,115 @@ def test_second_undo_of_the_same_receipt_is_rejected(tmp_path, monkeypatch) -> N
         assert "nothing to undo" in str(err)
     else:  # pragma: no cover - defensive
         raise AssertionError("expected a validation error for a repeated undo")
+
+
+def _live_snapshot(entity_id: str, window: Window, *, spike: bool) -> Snapshot:
+    from custom_components.entity_o_mat.engine import timeline_to_snapshot
+    from custom_components.entity_o_mat.recorder_adapter import EntityTimeline
+    from custom_components.entity_o_mat.snapshot import SnapshotMeta
+
+    values = [10.0, 10.0, 1000.0 if spike else 10.0, 10.0]
+    states = tuple(
+        StateRecord(
+            f"2026-11-01T0{index}:00:00.000000Z",
+            f"{value:.3f}",
+        )
+        for index, value in enumerate(values)
+    )
+    return timeline_to_snapshot(
+        EntityTimeline(entity_id=entity_id, states=states),
+        window,
+        meta=SnapshotMeta(entity_id=entity_id),
+    )
+
+
+def _patch_live(monkeypatch, snapshot):
+    async def _load(hass, entity_id, window, statistic_id=None):
+        return snapshot
+
+    monkeypatch.setattr(svc, "_load_live_snapshot", _load)
+
+
+def test_sanitize_plan_reports_spike_removal(tmp_path, monkeypatch) -> None:
+    _patch(monkeypatch)
+    _patch_live(monkeypatch, _live_snapshot("sensor.a", Window(WINDOW[0], WINDOW[1]), spike=True))
+    hass = _Hass(tmp_path)
+
+    response = asyncio.run(
+        svc.async_handle_sanitize(
+            hass,
+            _Call(
+                entity_id="sensor.a",
+                start=WINDOW[0],
+                end=WINDOW[1],
+                remove_spikes=True,
+                spike_replacement="interpolate",
+            ),
+        )
+    )
+    assert response["recorder_written"] is False
+    assert response["removed_spikes"] == 1
+    assert response["note"] == svc.WRITE_DISABLED_NOTE
+    assert response["diff"]["states_changed"] == 1
+
+
+def test_analyze_reports_footprint(tmp_path, monkeypatch) -> None:
+    _patch(monkeypatch)
+    _patch_live(monkeypatch, _live_snapshot("sensor.a", Window(WINDOW[0], WINDOW[1]), spike=True))
+    hass = _Hass(tmp_path)
+
+    report = asyncio.run(
+        svc.async_handle_analyze(hass, _Call(entity_id="sensor.a", start=WINDOW[0], end=WINDOW[1]))
+    )
+    assert report["entity_id"] == "sensor.a"
+    assert report["state_count"] == 4
+    assert [event["kind"] for event in report["detected_events"]] == ["spike"]
+    assert report["snapshot_hash"]
+
+
+def test_splice_plan_into_target(tmp_path, monkeypatch) -> None:
+    from custom_components.entity_o_mat.engine import timeline_to_snapshot
+    from custom_components.entity_o_mat.recorder_adapter import EntityTimeline
+    from custom_components.entity_o_mat.snapshot import SnapshotMeta
+
+    _patch(monkeypatch)
+    source = timeline_to_snapshot(
+        EntityTimeline(
+            entity_id="sensor.source",
+            states=(
+                StateRecord("2026-11-01T01:00:00.000000Z", "20.000"),
+                StateRecord("2026-11-01T02:00:00.000000Z", "30.000"),
+            ),
+        ),
+        Window(WINDOW[0], WINDOW[1]),
+        meta=SnapshotMeta(entity_id="sensor.source"),
+    )
+    store = svc.SnapshotStore(tmp_path / "entity_o_mat" / "snapshots")
+    snapshot_id = store.save(source)
+
+    target = timeline_to_snapshot(
+        EntityTimeline(
+            entity_id="sensor.target",
+            states=(StateRecord("2026-11-01T01:00:00.000000Z", "1.000"),),
+        ),
+        Window(WINDOW[0], WINDOW[1]),
+        meta=SnapshotMeta(entity_id="sensor.target"),
+    )
+    _patch_live(monkeypatch, target)
+    hass = _Hass(tmp_path)
+
+    response = asyncio.run(
+        svc.async_handle_splice(
+            hass,
+            _Call(
+                snapshot_id=snapshot_id,
+                entity_id="sensor.target",
+                strategy="gap_fill",
+                dry_run=True,
+            ),
+        )
+    )
+    assert response["recorder_written"] is False
+    assert response["added_states"] == 1
+    assert response["changed_states"] == 0
+    assert response["strategy"] == "gap_fill"

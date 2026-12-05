@@ -117,3 +117,183 @@ undo:
       description: Reason recorded in the journal.
       selector:
         text:
+
+splice:
+  name: Splice
+  description: >-
+    Merge a time range from a stored snapshot into a target entity. Strategies:
+    gap_fill (only missing timestamps), overwrite (source wins) or additive.
+  fields:
+    snapshot_id:
+      name: Source snapshot
+      description: Content hash of the source snapshot.
+      required: true
+      selector:
+        text:
+    entity_id:
+      name: Target entity
+      description: Target entity (defaults to the snapshot's own entity).
+      selector:
+        entity:
+          multiple: false
+    start:
+      name: Range start
+      description: ISO-8601 start (defaults to the snapshot window).
+      selector:
+        text:
+    end:
+      name: Range end
+      description: ISO-8601 end (defaults to the snapshot window).
+      selector:
+        text:
+    statistic_id:
+      name: Statistic ID
+      description: Long-term statistics ID if it differs from the entity ID.
+      selector:
+        text:
+    strategy:
+      name: Strategy
+      description: How to resolve rows that already exist at the same timestamp.
+      default: gap_fill
+      selector:
+        select:
+          options:
+            - gap_fill
+            - overwrite
+            - additive
+    dry_run:
+      name: Dry run
+      description: Preview only, no write.
+      default: true
+      selector:
+        boolean:
+    confirm_write:
+      name: Confirm recorder write
+      description: Explicit gate for the write; the result is undoable.
+      default: false
+      selector:
+        boolean:
+    change_reason:
+      name: Change reason
+      description: Reason recorded in the journal.
+      selector:
+        text:
+
+sanitize:
+  name: Sanitize
+  description: >-
+    Repair a timeline: remove spikes or dropouts, scale values, recalibrate
+    statistics sums. The previous rows are captured for undo.
+  fields:
+    entity_id:
+      name: Entity
+      required: true
+      selector:
+        entity:
+          multiple: false
+    start:
+      name: Window start
+      description: ISO-8601 start (default 24 hours ago).
+      selector:
+        text:
+    end:
+      name: Window end
+      description: ISO-8601 end (default now).
+      selector:
+        text:
+    statistic_id:
+      name: Statistic ID
+      selector:
+        text:
+    remove_spikes:
+      name: Remove spikes
+      default: false
+      selector:
+        boolean:
+    spike_factor:
+      name: Spike factor
+      description: Threshold in robust standard deviations (median/MAD).
+      default: 4.0
+      selector:
+        number:
+          min: 1
+          max: 20
+          step: 0.5
+    spike_replacement:
+      name: Spike replacement
+      default: interpolate
+      selector:
+        select:
+          options:
+            - interpolate
+            - drop
+    remove_dropouts:
+      name: Remove dropouts
+      description: Drop unavailable/unknown rows.
+      default: false
+      selector:
+        boolean:
+    scale:
+      name: Scale factor
+      description: Multiply numeric states and statistics by this factor.
+      selector:
+        number:
+          min: -1000
+          max: 1000
+          step: 0.001
+    recalibrate_sum:
+      name: Recalibrate sum
+      description: Rebuild a monotonic statistics sum from the state deltas.
+      default: false
+      selector:
+        boolean:
+    dry_run:
+      name: Dry run
+      default: true
+      selector:
+        boolean:
+    confirm_write:
+      name: Confirm recorder write
+      default: false
+      selector:
+        boolean:
+    change_reason:
+      name: Change reason
+      selector:
+        text:
+
+analyze:
+  name: Analyze
+  description: >-
+    Forensic report: footprint, state gaps, statistics holes, unavailable rows
+    and detected anomalies.
+  fields:
+    entity_id:
+      name: Entity
+      required: true
+      selector:
+        entity:
+          multiple: false
+    start:
+      name: Window start
+      description: ISO-8601 start (default 24 hours ago).
+      selector:
+        text:
+    end:
+      name: Window end
+      description: ISO-8601 end (default now).
+      selector:
+        text:
+    statistic_id:
+      name: Statistic ID
+      selector:
+        text:
+    gap_factor:
+      name: Gap factor
+      description: A gap is reported above this multiple of the median spacing.
+      default: 3.0
+      selector:
+        number:
+          min: 1.1
+          max: 20
+          step: 0.1

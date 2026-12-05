@@ -1,18 +1,19 @@
-"""Recorder writer for restore operations, with a reversible receipt.
+"""Recorder writer for restore, splice and sanitize operations.
 
-Phase 1 shipped ``restore`` as plan-only.  This module adds the actual write
-path against the Home Assistant 2026.11 recorder schema.  Every write is
-recorded in a :class:`RestoreReceipt`, so :func:`undo_restore` can remove
-exactly the rows a restore created (invariant I2: every mutation is undoable).
+Every write produces a :class:`RestoreReceipt`.  The receipt is the undo
+ledger: it tracks the rows that were inserted *and* — for replace operations —
+the exact rows that were removed, so :func:`undo_restore` can rebuild the
+previous state (invariant I2).
 
 Safety rules:
 
-* the writer is synchronous and must run inside ``async_add_executor_job`` (I1),
-* the service layer only calls it when the caller passed ``confirm_write=true``
-  and ``dry_run=false``,
-* a restore into an entity that already owns statistics inside the window is
-  refused instead of silently merging (conflict strategies are a later phase),
-* ``undo`` deletes only rows listed in the receipt, never a range by timestamp.
+* all functions are synchronous and must run on the recorder's DB executor (I1),
+* the read-check-write section is serialised with a process lock,
+* ``apply_snapshot`` refuses to write into a populated window,
+* ``apply_replace`` is explicit about replacing a window and captures every
+  deleted row first,
+* ``undo`` deletes only rows listed in the receipt and re-inserts the captured
+  rows; it never works on a timestamp range.
 """
 
 from __future__ import annotations
@@ -20,13 +21,12 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from .snapshot import Snapshot, StateRecord, to_iso_z
 
-_RECEIPT_VERSION = 1
-_DEFAULT_STATISTICS_INTERVAL = timedelta(hours=1)
+_RECEIPT_VERSION = 2
 
 # Serialises the read-check-write section: the conflict guard and the insert
 # must not interleave between two executor threads, otherwise both can see an
@@ -41,12 +41,13 @@ class RestoreConflictError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class RestoreReceipt:
-    """Exact inventory of the rows a restore inserted."""
+    """Exact inventory of the rows a write inserted and removed."""
 
     receipt_id: str
     entity_id: str
     snapshot_id: str
     applied_at: str
+    mode: str = "insert"
     state_row_ids: tuple[int, ...] = ()
     attribute_row_ids: tuple[int, ...] = ()
     statistics_row_ids: tuple[int, ...] = ()
@@ -55,6 +56,10 @@ class RestoreReceipt:
     statistics_meta_id: int | None = None
     statistics_meta_created: bool = False
     restored_state: bool = False
+    registry_entity_id: str | None = None
+    registry_created: bool = False
+    removed_states: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    removed_statistics: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> dict[str, Any]:
@@ -64,6 +69,7 @@ class RestoreReceipt:
             "entity_id": self.entity_id,
             "snapshot_id": self.snapshot_id,
             "applied_at": self.applied_at,
+            "mode": self.mode,
             "state_row_ids": list(self.state_row_ids),
             "attribute_row_ids": list(self.attribute_row_ids),
             "statistics_row_ids": list(self.statistics_row_ids),
@@ -72,6 +78,10 @@ class RestoreReceipt:
             "statistics_meta_id": self.statistics_meta_id,
             "statistics_meta_created": self.statistics_meta_created,
             "restored_state": self.restored_state,
+            "registry_entity_id": self.registry_entity_id,
+            "registry_created": self.registry_created,
+            "removed_states": list(self.removed_states),
+            "removed_statistics": list(self.removed_statistics),
             "warnings": list(self.warnings),
         }
 
@@ -82,6 +92,7 @@ class RestoreReceipt:
             entity_id=payload["entity_id"],
             snapshot_id=payload["snapshot_id"],
             applied_at=payload["applied_at"],
+            mode=payload.get("mode", "insert"),
             state_row_ids=tuple(payload.get("state_row_ids", ())),
             attribute_row_ids=tuple(payload.get("attribute_row_ids", ())),
             statistics_row_ids=tuple(payload.get("statistics_row_ids", ())),
@@ -90,6 +101,10 @@ class RestoreReceipt:
             statistics_meta_id=payload.get("statistics_meta_id"),
             statistics_meta_created=bool(payload.get("statistics_meta_created", False)),
             restored_state=bool(payload.get("restored_state", False)),
+            registry_entity_id=payload.get("registry_entity_id"),
+            registry_created=bool(payload.get("registry_created", False)),
+            removed_states=tuple(payload.get("removed_states", ())),
+            removed_statistics=tuple(payload.get("removed_statistics", ())),
             warnings=tuple(payload.get("warnings", ())),
         )
 
@@ -102,6 +117,9 @@ class UndoResult:
     deleted_statistics: int
     removed_states_meta: bool
     removed_statistics_meta: bool
+    restored_states: int = 0
+    restored_statistics: int = 0
+    removed_registry_entry: bool = False
 
 
 def _epoch(value: str) -> float:
@@ -118,6 +136,16 @@ def _attributes_payload(record: StateRecord) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
+
+
+def _attributes_from_db(shared_attrs: str | None) -> dict[str, Any]:
+    if not shared_attrs:
+        return {}
+    try:
+        parsed = json.loads(shared_attrs)
+    except json.JSONDecodeError:
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
 
 
 def _models() -> tuple[Any, Any, Any, Any, Any]:
@@ -143,168 +171,35 @@ def _make_receipt_id(entity_id: str, snapshot_id: str) -> str:
     return f"rst_{entity_id.replace('.', '_')}_{stamp}_{snapshot_id[:8]}"
 
 
-def apply_snapshot(
-    hass: Any,
-    snapshot: Snapshot,
-    entity_id: str | None = None,
-    restore_state: bool = True,
-) -> RestoreReceipt:
-    """Write a snapshot's states and statistics for ``entity_id``.
+def _get_or_create_states_meta(session: Any, entity_id: str) -> tuple[Any, bool]:
+    from sqlalchemy import select  # noqa: PLC0415
 
-    Must run in the executor.  Raises :class:`RestoreConflictError` when the
-    target already owns **states or statistics** inside the snapshot window —
-    a restore never merges into existing rows, it only writes into a free
-    window (conflict strategies are a later phase).
-    """
-    from sqlalchemy import func, select  # noqa: PLC0415
+    _, _, StatesMeta, _, _ = _models()
+    row = session.execute(
+        select(StatesMeta).where(StatesMeta.entity_id == entity_id)
+    ).scalar_one_or_none()
+    if row is not None:
+        return row, False
+    row = StatesMeta(entity_id=entity_id)
+    session.add(row)
+    session.flush()
+    return row, True
 
-    States, StateAttributes, StatesMeta, Statistics, StatisticsMeta = _models()
-    target = entity_id or snapshot.entity_id
-    statistic_id = target
-    start_ts = _epoch(snapshot.window.start)
-    end_ts = _epoch(snapshot.window.end)
-    now_ts = datetime.now(tz=UTC).timestamp()
 
-    state_ids: list[int] = []
-    attribute_ids: list[int] = []
-    statistics_ids: list[int] = []
+def _get_or_create_statistics_meta(
+    session: Any, snapshot: Snapshot, statistic_id: str
+) -> tuple[Any, bool]:
+    from sqlalchemy import select  # noqa: PLC0415
 
-    with _WRITE_LOCK, _session(hass) as session:
-        states_meta = session.execute(
-            select(StatesMeta).where(StatesMeta.entity_id == target)
-        ).scalar_one_or_none()
-        states_meta_created = states_meta is None
-        if states_meta is None:
-            states_meta = StatesMeta(entity_id=target)
-            session.add(states_meta)
-            session.flush()
-
-        # A target that already owns state rows inside the window is refused:
-        # appending would silently duplicate the timeline (the copy would then
-        # no longer be diff-identical to the source, and undo could only remove
-        # the rows it wrote). This guard used to cover statistics only, so a
-        # states-only snapshot duplicated freely.
-        if snapshot.states and not states_meta_created:
-            existing_states = session.execute(
-                select(func.count())
-                .select_from(States)
-                .where(
-                    States.metadata_id == states_meta.metadata_id,
-                    States.last_updated_ts >= start_ts,
-                    States.last_updated_ts <= end_ts,
-                )
-            ).scalar_one()
-            if existing_states:
-                raise RestoreConflictError(
-                    f"{target} already has {existing_states} state rows in "
-                    f"{snapshot.window.start}..{snapshot.window.end}; "
-                    "choose another target entity or a window without data"
-                )
-
-        statistics_meta = session.execute(
-            select(StatisticsMeta).where(StatisticsMeta.statistic_id == statistic_id)
-        ).scalar_one_or_none()
-
-        if statistics_meta is not None and snapshot.statistics:
-            existing = session.execute(
-                select(func.count())
-                .select_from(Statistics)
-                .where(
-                    Statistics.metadata_id == statistics_meta.id,
-                    Statistics.start_ts >= start_ts,
-                    Statistics.start_ts <= end_ts,
-                )
-            ).scalar_one()
-            if existing:
-                raise RestoreConflictError(
-                    f"{statistic_id} already has {existing} statistics rows in "
-                    f"{snapshot.window.start}..{snapshot.window.end}; "
-                    "choose another target entity or a window without data"
-                )
-
-        statistics_meta_created = False
-        if snapshot.statistics and statistics_meta is None:
-            statistics_meta = _create_statistics_meta(session, snapshot, statistic_id)
-            session.flush()
-            statistics_meta_created = True
-
-        states_meta_id = states_meta.metadata_id
-        statistics_meta_id = None if statistics_meta is None else statistics_meta.id
-
-        attribute_cache: dict[str, int] = {}
-        for record in snapshot.states:
-            payload = _attributes_payload(record)
-            attributes_id = attribute_cache.get(payload)
-            if attributes_id is None:
-                attribute = StateAttributes(shared_attrs=payload, hash=None)
-                session.add(attribute)
-                session.flush()
-                attributes_id = attribute.attributes_id
-                attribute_cache[payload] = attributes_id
-                attribute_ids.append(attributes_id)
-
-            moment = _epoch(record.ts)
-            row = States(
-                state=record.state,
-                metadata_id=states_meta.metadata_id,
-                attributes_id=attributes_id,
-                last_updated_ts=moment,
-                last_changed_ts=moment,
-                last_reported_ts=None,
-                origin_idx=0,
-            )
-            session.add(row)
-            session.flush()
-            state_ids.append(row.state_id)
-
-        if statistics_meta is not None:
-            for statistic in snapshot.statistics:
-                row = Statistics(
-                    metadata_id=statistics_meta.id,
-                    created_ts=now_ts,
-                    start_ts=_epoch(statistic.ts),
-                    mean=statistic.mean,
-                    min=statistic.min,
-                    max=statistic.max,
-                    state=statistic.state,
-                    sum=statistic.sum,
-                )
-                session.add(row)
-                session.flush()
-                statistics_ids.append(row.id)
-
-    restored_state = False
-    warnings: list[str] = []
-    if restore_state and snapshot.restore_state is not None:
-        try:
-            hass.states.async_set(
-                target,
-                snapshot.restore_state.state,
-                dict(snapshot.restore_state.attributes),
-                force_update=True,
-            )
-            restored_state = True
-        except Exception as err:  # pragma: no cover - defensive, HA runtime only
-            warnings.append(f"could not set state machine value: {err}")
-
-    if snapshot.restore_state is None:
-        warnings.append("snapshot has no restore state; state machine untouched")
-
-    return RestoreReceipt(
-        receipt_id=_make_receipt_id(target, snapshot_hash_of(snapshot)),
-        entity_id=target,
-        snapshot_id=snapshot_hash_of(snapshot),
-        applied_at=to_iso_z(datetime.now(tz=UTC)),
-        state_row_ids=tuple(state_ids),
-        attribute_row_ids=tuple(attribute_ids),
-        statistics_row_ids=tuple(statistics_ids),
-        states_meta_id=states_meta_id,
-        states_meta_created=states_meta_created,
-        statistics_meta_id=statistics_meta_id,
-        statistics_meta_created=statistics_meta_created,
-        restored_state=restored_state,
-        warnings=tuple(warnings),
-    )
+    _, _, _, _, StatisticsMeta = _models()
+    row = session.execute(
+        select(StatisticsMeta).where(StatisticsMeta.statistic_id == statistic_id)
+    ).scalar_one_or_none()
+    if row is not None:
+        return row, False
+    row = _create_statistics_meta(session, snapshot, statistic_id)
+    session.flush()
+    return row, True
 
 
 def _create_statistics_meta(session: Any, snapshot: Snapshot, statistic_id: str) -> Any:
@@ -326,73 +221,388 @@ def _create_statistics_meta(session: Any, snapshot: Snapshot, statistic_id: str)
     return meta_row
 
 
-def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
-    """Delete exactly the rows a restore created.
+def _insert_snapshot_rows(
+    session: Any,
+    snapshot: Snapshot,
+    states_meta_id: int,
+    statistics_meta_id: int | None,
+) -> tuple[list[int], list[int], list[int]]:
+    """Insert the normalized rows; returns (state_ids, attr_ids, stat_ids)."""
+    States, StateAttributes, _, Statistics, _ = _models()
+    now_ts = datetime.now(tz=UTC).timestamp()
+    state_ids: list[int] = []
+    attribute_ids: list[int] = []
+    statistics_ids: list[int] = []
 
-    Must run in the executor.  Metadata rows are only removed when they were
-    created by the restore *and* are no longer referenced by other rows.
+    attribute_cache: dict[str, int] = {}
+    for record in snapshot.states:
+        payload = _attributes_payload(record)
+        attributes_id = attribute_cache.get(payload)
+        if attributes_id is None:
+            attribute = StateAttributes(shared_attrs=payload, hash=None)
+            session.add(attribute)
+            session.flush()
+            attributes_id = attribute.attributes_id
+            attribute_cache[payload] = attributes_id
+            attribute_ids.append(attributes_id)
+
+        moment = _epoch(record.ts)
+        row = States(
+            state=record.state,
+            metadata_id=states_meta_id,
+            attributes_id=attributes_id,
+            last_updated_ts=moment,
+            last_changed_ts=moment,
+            last_reported_ts=None,
+            origin_idx=0,
+        )
+        session.add(row)
+        session.flush()
+        state_ids.append(row.state_id)
+
+    if statistics_meta_id is not None:
+        for statistic in snapshot.statistics:
+            row = Statistics(
+                metadata_id=statistics_meta_id,
+                created_ts=now_ts,
+                start_ts=_epoch(statistic.ts),
+                mean=statistic.mean,
+                min=statistic.min,
+                max=statistic.max,
+                state=statistic.state,
+                sum=statistic.sum,
+            )
+            session.add(row)
+            session.flush()
+            statistics_ids.append(row.id)
+
+    return state_ids, attribute_ids, statistics_ids
+
+
+def apply_snapshot(
+    hass: Any,
+    snapshot: Snapshot,
+    entity_id: str | None = None,
+    restore_state: bool = True,
+) -> RestoreReceipt:
+    """Insert a snapshot into an empty window (never merge into existing rows)."""
+    from sqlalchemy import func, select  # noqa: PLC0415
+
+    States, _, _, Statistics, _ = _models()
+    target = entity_id or snapshot.entity_id
+    start_ts = _epoch(snapshot.window.start)
+    end_ts = _epoch(snapshot.window.end)
+
+    with _WRITE_LOCK, _session(hass) as session:
+        states_meta, states_meta_created = _get_or_create_states_meta(session, target)
+
+        if snapshot.states and not states_meta_created:
+            existing_states = session.execute(
+                select(func.count())
+                .select_from(States)
+                .where(
+                    States.metadata_id == states_meta.metadata_id,
+                    States.last_updated_ts >= start_ts,
+                    States.last_updated_ts <= end_ts,
+                )
+            ).scalar_one()
+            if existing_states:
+                raise RestoreConflictError(
+                    f"{target} already has {existing_states} state rows in "
+                    f"{snapshot.window.start}..{snapshot.window.end}; "
+                    "choose another target entity or a window without data"
+                )
+
+        statistics_meta: Any = None
+        statistics_meta_created = False
+        if snapshot.statistics:
+            statistics_meta, statistics_meta_created = _get_or_create_statistics_meta(
+                session, snapshot, target
+            )
+            existing = session.execute(
+                select(func.count())
+                .select_from(Statistics)
+                .where(
+                    Statistics.metadata_id == statistics_meta.id,
+                    Statistics.start_ts >= start_ts,
+                    Statistics.start_ts <= end_ts,
+                )
+            ).scalar_one()
+            if existing:
+                raise RestoreConflictError(
+                    f"{target} already has {existing} statistics rows in "
+                    f"{snapshot.window.start}..{snapshot.window.end}; "
+                    "choose another target entity or a window without data"
+                )
+
+        state_ids, attribute_ids, statistics_ids = _insert_snapshot_rows(
+            session,
+            snapshot,
+            states_meta.metadata_id,
+            None if statistics_meta is None else statistics_meta.id,
+        )
+        states_meta_id = states_meta.metadata_id
+        statistics_meta_id = None if statistics_meta is None else statistics_meta.id
+
+    restored_state, warnings = _mirror_state(hass, snapshot, target, restore_state)
+    return RestoreReceipt(
+        receipt_id=_make_receipt_id(target, snapshot_hash_of(snapshot)),
+        entity_id=target,
+        snapshot_id=snapshot_hash_of(snapshot),
+        applied_at=to_iso_z(datetime.now(tz=UTC)),
+        mode="insert",
+        state_row_ids=tuple(state_ids),
+        attribute_row_ids=tuple(attribute_ids),
+        statistics_row_ids=tuple(statistics_ids),
+        states_meta_id=states_meta_id,
+        states_meta_created=states_meta_created,
+        statistics_meta_id=statistics_meta_id,
+        statistics_meta_created=statistics_meta_created,
+        restored_state=restored_state,
+        warnings=tuple(warnings),
+    )
+
+
+def apply_replace(
+    hass: Any,
+    desired: Snapshot,
+    entity_id: str | None = None,
+    restore_state: bool = False,
+) -> RestoreReceipt:
+    """Replace the target's rows inside ``desired.window`` with ``desired``.
+
+    Every removed row is captured in the receipt, so ``undo_restore`` can
+    rebuild the exact previous timeline (used by splice and sanitize).
     """
+    from sqlalchemy import delete, select  # noqa: PLC0415
+
+    States, StateAttributes, _, Statistics, _ = _models()
+    target = entity_id or desired.entity_id
+    start_ts = _epoch(desired.window.start)
+    end_ts = _epoch(desired.window.end)
+
+    removed_states: list[dict[str, Any]] = []
+    removed_statistics: list[dict[str, Any]] = []
+    deleted_attribute_ids: set[int] = set()
+
+    with _WRITE_LOCK, _session(hass) as session:
+        states_meta, states_meta_created = _get_or_create_states_meta(session, target)
+        statistics_meta: Any = None
+        statistics_meta_created = False
+        if desired.statistics:
+            statistics_meta, statistics_meta_created = _get_or_create_statistics_meta(
+                session, desired, target
+            )
+
+        if not states_meta_created:
+            rows = session.execute(
+                select(
+                    States.state_id,
+                    States.state,
+                    States.last_updated_ts,
+                    States.attributes_id,
+                    StateAttributes.shared_attrs,
+                )
+                .outerjoin(
+                    StateAttributes,
+                    States.attributes_id == StateAttributes.attributes_id,
+                )
+                .where(
+                    States.metadata_id == states_meta.metadata_id,
+                    States.last_updated_ts >= start_ts,
+                    States.last_updated_ts <= end_ts,
+                )
+                .order_by(States.last_updated_ts)
+            ).all()
+            for row in rows:
+                if row.attributes_id is not None:
+                    deleted_attribute_ids.add(row.attributes_id)
+                removed_states.append(
+                    {
+                        "ts": to_iso_z(row.last_updated_ts),
+                        "state": row.state,
+                        "attributes": _attributes_from_db(row.shared_attrs),
+                    }
+                )
+            if rows:
+                session.execute(
+                    delete(States).where(
+                        States.metadata_id == states_meta.metadata_id,
+                        States.last_updated_ts >= start_ts,
+                        States.last_updated_ts <= end_ts,
+                    )
+                )
+                session.flush()
+
+        if statistics_meta is not None and not statistics_meta_created:
+            rows = session.execute(
+                select(
+                    Statistics.id,
+                    Statistics.start_ts,
+                    Statistics.mean,
+                    Statistics.min,
+                    Statistics.max,
+                    Statistics.state,
+                    Statistics.sum,
+                )
+                .where(
+                    Statistics.metadata_id == statistics_meta.id,
+                    Statistics.start_ts >= start_ts,
+                    Statistics.start_ts <= end_ts,
+                )
+                .order_by(Statistics.start_ts)
+            ).all()
+            for row in rows:
+                removed_statistics.append(
+                    {
+                        "ts": to_iso_z(row.start_ts),
+                        "mean": row.mean,
+                        "min": row.min,
+                        "max": row.max,
+                        "state": row.state,
+                        "sum": row.sum,
+                    }
+                )
+            if rows:
+                session.execute(
+                    delete(Statistics).where(
+                        Statistics.metadata_id == statistics_meta.id,
+                        Statistics.start_ts >= start_ts,
+                        Statistics.start_ts <= end_ts,
+                    )
+                )
+                session.flush()
+
+        # Drop attributes that no longer belong to any state row.
+        if deleted_attribute_ids:
+            session.execute(
+                delete(StateAttributes).where(
+                    StateAttributes.attributes_id.in_(deleted_attribute_ids),
+                    StateAttributes.attributes_id.not_in(
+                        select(States.attributes_id).where(States.attributes_id.is_not(None))
+                    ),
+                )
+            )
+            session.flush()
+
+        state_ids, attribute_ids, statistics_ids = _insert_snapshot_rows(
+            session,
+            desired,
+            states_meta.metadata_id,
+            None if statistics_meta is None else statistics_meta.id,
+        )
+        states_meta_id = states_meta.metadata_id
+        statistics_meta_id = None if statistics_meta is None else statistics_meta.id
+
+    restored_state, warnings = _mirror_state(hass, desired, target, restore_state)
+    return RestoreReceipt(
+        receipt_id=_make_receipt_id(target, snapshot_hash_of(desired)),
+        entity_id=target,
+        snapshot_id=snapshot_hash_of(desired),
+        applied_at=to_iso_z(datetime.now(tz=UTC)),
+        mode="replace",
+        state_row_ids=tuple(state_ids),
+        attribute_row_ids=tuple(attribute_ids),
+        statistics_row_ids=tuple(statistics_ids),
+        states_meta_id=states_meta_id,
+        states_meta_created=states_meta_created,
+        statistics_meta_id=statistics_meta_id,
+        statistics_meta_created=statistics_meta_created,
+        restored_state=restored_state,
+        removed_states=tuple(removed_states),
+        removed_statistics=tuple(removed_statistics),
+        warnings=tuple(warnings),
+    )
+
+
+def _mirror_state(
+    hass: Any, snapshot: Snapshot, target: str, restore_state: bool
+) -> tuple[bool, list[str]]:
+    warnings: list[str] = []
+    if not restore_state:
+        return False, warnings
+    if snapshot.restore_state is None:
+        warnings.append("snapshot has no restore state; state machine untouched")
+        return False, warnings
+    try:
+        hass.states.async_set(
+            target,
+            snapshot.restore_state.state,
+            dict(snapshot.restore_state.attributes),
+            force_update=True,
+        )
+        return True, warnings
+    except Exception as err:  # pragma: no cover - HA runtime only
+        warnings.append(f"could not set state machine value: {err}")
+        return False, warnings
+
+
+def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
+    """Delete the inserted rows and re-insert everything the write removed."""
     from sqlalchemy import delete, func, select  # noqa: PLC0415
 
     States, StateAttributes, StatesMeta, Statistics, StatisticsMeta = _models()
 
-    with _session(hass) as session:
-        deleted_states = 0
-        if receipt.state_row_ids:
-            result = session.execute(
-                delete(States).where(States.state_id.in_(receipt.state_row_ids))
-            )
-            deleted_states = result.rowcount or 0
+    with _WRITE_LOCK, _session(hass) as session:
+        deleted_states = _delete_ids(session, States, States.state_id, receipt.state_row_ids)
+        deleted_statistics = _delete_ids(
+            session, Statistics, Statistics.id, receipt.statistics_row_ids
+        )
+        deleted_attributes = _delete_ids(
+            session,
+            StateAttributes,
+            StateAttributes.attributes_id,
+            receipt.attribute_row_ids,
+        )
 
-        deleted_attributes = 0
-        if receipt.attribute_row_ids:
-            result = session.execute(
-                delete(StateAttributes).where(
-                    StateAttributes.attributes_id.in_(receipt.attribute_row_ids)
-                )
-            )
-            deleted_attributes = result.rowcount or 0
+        states_meta_id = receipt.states_meta_id
+        statistics_meta_id = receipt.statistics_meta_id
 
-        deleted_statistics = 0
-        if receipt.statistics_row_ids:
-            result = session.execute(
-                delete(Statistics).where(Statistics.id.in_(receipt.statistics_row_ids))
+        if receipt.removed_statistics and statistics_meta_id is None:
+            statistics_meta_id = _resolve_statistics_meta_id(session, receipt.entity_id)
+
+        restored_states = 0
+        if receipt.removed_states and states_meta_id is not None:
+            restored_states = _reinsert_states(session, states_meta_id, receipt.removed_states)
+
+        restored_statistics = 0
+        if receipt.removed_statistics and statistics_meta_id is not None:
+            restored_statistics = _reinsert_statistics(
+                session, statistics_meta_id, receipt.removed_statistics
             )
-            deleted_statistics = result.rowcount or 0
 
         removed_states_meta = False
-        if receipt.states_meta_created and receipt.states_meta_id is not None:
+        if receipt.states_meta_created and states_meta_id is not None:
             references = session.execute(
-                select(func.count())
-                .select_from(States)
-                .where(States.metadata_id == receipt.states_meta_id)
+                select(func.count()).select_from(States).where(States.metadata_id == states_meta_id)
             ).scalar_one()
             if not references:
                 result = session.execute(
-                    delete(StatesMeta).where(StatesMeta.metadata_id == receipt.states_meta_id)
+                    delete(StatesMeta).where(StatesMeta.metadata_id == states_meta_id)
                 )
-                # Report only a row this call actually removed: a repeated undo
-                # finds the metadata already gone and must not claim it deleted
-                # something.
                 removed_states_meta = (result.rowcount or 0) > 0
 
         removed_statistics_meta = False
-        if receipt.statistics_meta_created and receipt.statistics_meta_id is not None:
+        if receipt.statistics_meta_created and statistics_meta_id is not None:
             references = session.execute(
                 select(func.count())
                 .select_from(Statistics)
-                .where(Statistics.metadata_id == receipt.statistics_meta_id)
+                .where(Statistics.metadata_id == statistics_meta_id)
             ).scalar_one()
             if not references:
                 result = session.execute(
-                    delete(StatisticsMeta).where(StatisticsMeta.id == receipt.statistics_meta_id)
+                    delete(StatisticsMeta).where(StatisticsMeta.id == statistics_meta_id)
                 )
                 removed_statistics_meta = (result.rowcount or 0) > 0
 
-    if receipt.restored_state:
+    removed_registry_entry = False
+    if receipt.registry_created and receipt.registry_entity_id is not None:
+        removed_registry_entry = _remove_registry_entry(hass, receipt.registry_entity_id)
+
+    if receipt.restored_state or receipt.registry_created:
         try:
             hass.states.async_remove(receipt.entity_id)
-        except Exception:  # pragma: no cover - defensive, HA runtime only
+        except Exception:  # pragma: no cover - HA runtime only
             pass
 
     return UndoResult(
@@ -402,7 +612,102 @@ def undo_restore(hass: Any, receipt: RestoreReceipt) -> UndoResult:
         deleted_statistics=deleted_statistics,
         removed_states_meta=removed_states_meta,
         removed_statistics_meta=removed_statistics_meta,
+        restored_states=restored_states,
+        restored_statistics=restored_statistics,
+        removed_registry_entry=removed_registry_entry,
     )
+
+
+def _delete_ids(session: Any, model: Any, column: Any, ids: tuple[int, ...]) -> int:
+    from sqlalchemy import delete  # noqa: PLC0415
+
+    if not ids:
+        return 0
+    result = session.execute(delete(model).where(column.in_(ids)))
+    return result.rowcount or 0
+
+
+def _resolve_statistics_meta_id(session: Any, statistic_id: str) -> int | None:
+    from sqlalchemy import select  # noqa: PLC0415
+
+    _, _, _, _, StatisticsMeta = _models()
+    row = session.execute(
+        select(StatisticsMeta.id).where(StatisticsMeta.statistic_id == statistic_id)
+    ).scalar_one_or_none()
+    return None if row is None else int(row)
+
+
+def _reinsert_states(session: Any, states_meta_id: int, rows: tuple[dict[str, Any], ...]) -> int:
+    States, StateAttributes, _, _, _ = _models()
+    cache: dict[str, int] = {}
+    count = 0
+    for row in rows:
+        attributes = row.get("attributes") or {}
+        payload = json.dumps(
+            attributes,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        attributes_id = cache.get(payload)
+        if attributes_id is None:
+            attribute = StateAttributes(shared_attrs=payload, hash=None)
+            session.add(attribute)
+            session.flush()
+            attributes_id = attribute.attributes_id
+            cache[payload] = attributes_id
+        moment = _epoch(row["ts"])
+        session.add(
+            States(
+                state=row["state"],
+                metadata_id=states_meta_id,
+                attributes_id=attributes_id,
+                last_updated_ts=moment,
+                last_changed_ts=moment,
+                last_reported_ts=None,
+                origin_idx=0,
+            )
+        )
+        session.flush()
+        count += 1
+    return count
+
+
+def _reinsert_statistics(
+    session: Any, statistics_meta_id: int, rows: tuple[dict[str, Any], ...]
+) -> int:
+    _, _, _, Statistics, _ = _models()
+    now_ts = datetime.now(tz=UTC).timestamp()
+    count = 0
+    for row in rows:
+        session.add(
+            Statistics(
+                metadata_id=statistics_meta_id,
+                created_ts=now_ts,
+                start_ts=_epoch(row["ts"]),
+                mean=row.get("mean"),
+                min=row.get("min"),
+                max=row.get("max"),
+                state=row.get("state"),
+                sum=row.get("sum"),
+            )
+        )
+        session.flush()
+        count += 1
+    return count
+
+
+def _remove_registry_entry(hass: Any, entity_id: str) -> bool:
+    try:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        registry = er.async_get(hass)
+        if registry.async_get(entity_id) is None:
+            return False
+        registry.async_remove(entity_id)
+        return True
+    except Exception:  # pragma: no cover - HA runtime only
+        return False
 
 
 def snapshot_hash_of(snapshot: Snapshot) -> str:

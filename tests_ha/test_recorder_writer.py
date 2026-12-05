@@ -23,6 +23,7 @@ from sqlalchemy.pool import StaticPool  # noqa: E402
 from custom_components.entity_o_mat import recorder_writer  # noqa: E402
 from custom_components.entity_o_mat.recorder_writer import (  # noqa: E402
     RestoreConflictError,
+    apply_replace,
     apply_snapshot,
     undo_restore,
 )
@@ -229,3 +230,63 @@ def test_repeated_undo_reports_no_removal(session_factory) -> None:
     assert second.deleted_statistics == 0
     assert second.removed_states_meta is False
     assert second.removed_statistics_meta is False
+
+
+def test_replace_captures_and_reinserts_removed_rows(session_factory) -> None:
+    from homeassistant.components.recorder.db_schema import States, Statistics
+
+    hass = _Hass()
+    original = _snapshot()
+    apply_snapshot(hass, original, "sensor.replace")
+
+    desired = _snapshot()
+    desired = Snapshot(
+        meta=desired.meta,
+        window=desired.window,
+        states=tuple(
+            type(record)(record.ts, "999.0", record.attributes) for record in desired.states
+        ),
+        statistics=(StatisticsRecord("2026-11-01T00:00:00Z", mean=999.0, sum=999.0),),
+        statistics_meta=desired.statistics_meta,
+    )
+
+    receipt = apply_replace(hass, desired, "sensor.replace")
+    assert receipt.mode == "replace"
+    assert len(receipt.removed_states) == len(original.states)
+    assert receipt.removed_statistics
+
+    session = session_factory
+    values = {
+        row.state
+        for row in session.query(States).filter(States.metadata_id == receipt.states_meta_id).all()
+    }
+    assert values == {"999.0"}
+
+    outcome = undo_restore(hass, receipt)
+    assert outcome.restored_states == len(original.states)
+    assert outcome.restored_statistics == len(original.statistics)
+    restored = [
+        row.state
+        for row in session.query(States)
+        .filter(States.metadata_id == receipt.states_meta_id)
+        .order_by(States.last_updated_ts)
+        .all()
+    ]
+    assert restored == [record.state for record in original.states]
+    assert session.scalar(select(func.count()).select_from(Statistics)) == len(original.statistics)
+
+
+def test_replace_on_empty_target_is_undone_completely(session_factory) -> None:
+    from homeassistant.components.recorder.db_schema import States, StatesMeta
+
+    hass = _Hass()
+    desired = _snapshot()
+    receipt = apply_replace(hass, desired, "sensor.fresh")
+
+    session = session_factory
+    assert session.scalar(select(func.count()).select_from(States)) == len(desired.states)
+    outcome = undo_restore(hass, receipt)
+    assert outcome.deleted_states == len(desired.states)
+    assert outcome.removed_states_meta is True
+    assert session.scalar(select(func.count()).select_from(States)) == 0
+    assert session.scalar(select(func.count()).select_from(StatesMeta)) == 0

@@ -100,6 +100,132 @@
           "description": "Reason recorded in the journal."
         }
       }
+    },
+    "splice": {
+      "name": "Splice",
+      "description": "Merge a snapshot time range into a target entity.",
+      "fields": {
+        "snapshot_id": {
+          "name": "Source snapshot",
+          "description": "Content hash of the source snapshot."
+        },
+        "entity_id": {
+          "name": "Target entity",
+          "description": "Target entity."
+        },
+        "start": {
+          "name": "Range start",
+          "description": "ISO-8601 start."
+        },
+        "end": {
+          "name": "Range end",
+          "description": "ISO-8601 end."
+        },
+        "statistic_id": {
+          "name": "Statistic ID",
+          "description": "Statistics ID if different."
+        },
+        "strategy": {
+          "name": "Strategy",
+          "description": "gap_fill, overwrite or additive."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Preview only."
+        },
+        "confirm_write": {
+          "name": "Confirm recorder write",
+          "description": "Gate for the write."
+        },
+        "change_reason": {
+          "name": "Change reason",
+          "description": "Journal reason."
+        }
+      }
+    },
+    "sanitize": {
+      "name": "Sanitize",
+      "description": "Remove spikes/dropouts, scale values or recalibrate sums.",
+      "fields": {
+        "entity_id": {
+          "name": "Entity",
+          "description": "Entity to sanitize."
+        },
+        "start": {
+          "name": "Window start",
+          "description": "ISO-8601 start."
+        },
+        "end": {
+          "name": "Window end",
+          "description": "ISO-8601 end."
+        },
+        "statistic_id": {
+          "name": "Statistic ID",
+          "description": "Statistics ID if different."
+        },
+        "remove_spikes": {
+          "name": "Remove spikes",
+          "description": "Remove robust outliers."
+        },
+        "spike_factor": {
+          "name": "Spike factor",
+          "description": "Median/MAD threshold."
+        },
+        "spike_replacement": {
+          "name": "Spike replacement",
+          "description": "interpolate or drop."
+        },
+        "remove_dropouts": {
+          "name": "Remove dropouts",
+          "description": "Drop unavailable rows."
+        },
+        "scale": {
+          "name": "Scale factor",
+          "description": "Multiply numeric values."
+        },
+        "recalibrate_sum": {
+          "name": "Recalibrate sum",
+          "description": "Rebuild a monotonic sum."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Preview only."
+        },
+        "confirm_write": {
+          "name": "Confirm recorder write",
+          "description": "Gate for the write."
+        },
+        "change_reason": {
+          "name": "Change reason",
+          "description": "Journal reason."
+        }
+      }
+    },
+    "analyze": {
+      "name": "Analyze",
+      "description": "Forensic report for one entity.",
+      "fields": {
+        "entity_id": {
+          "name": "Entity",
+          "description": "Entity to analyze."
+        },
+        "start": {
+          "name": "Window start",
+          "description": "ISO-8601 start."
+        },
+        "end": {
+          "name": "Window end",
+          "description": "ISO-8601 end."
+        },
+        "statistic_id": {
+          "name": "Statistic ID",
+          "description": "Statistics ID if different."
+        },
+        "gap_factor": {
+          "name": "Gap factor",
+          "description": "Gap threshold multiple."
+        }
+      }
     }
   }
 }

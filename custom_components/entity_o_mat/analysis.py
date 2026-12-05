@@ -180,3 +180,82 @@ def events_as_dicts(events: Sequence[DetectedEvent]) -> list[dict[str, Any]]:
         }
         for event in events
     ]
+
+
+def _state_gaps(
+    records: Sequence[StateRecord], *, gap_factor: float
+) -> tuple[list[dict[str, Any]], float | None]:
+    """Return gaps larger than ``gap_factor`` times the median spacing."""
+    if len(records) < 3:
+        return [], None
+    deltas = [
+        event_distance_s(left.ts, right.ts)
+        for left, right in zip(records, records[1:], strict=False)
+    ]
+    positive = [delta for delta in deltas if delta > 0]
+    if not positive:
+        return [], None
+    median = statistics.median(positive)
+    threshold = max(median * gap_factor, median + 1)
+    gaps = [
+        {
+            "from": left.ts,
+            "to": right.ts,
+            "seconds": delta,
+        }
+        for left, right, delta in zip(records, records[1:], deltas, strict=False)
+        if delta > threshold
+    ]
+    return gaps, median
+
+
+def _statistics_gaps(records: Sequence[StateRecord]) -> list[str]:
+    """List hourly starts missing between the first and last statistics row."""
+    from datetime import timedelta
+
+    from .snapshot import to_iso_z  # noqa: PLC0415
+
+    if len(records) < 2:
+        return []
+    starts = [_parse_ts(record.ts) for record in records]
+    present = set(starts)
+    missing: list[str] = []
+    cursor = min(starts)
+    last = max(starts)
+    while cursor + timedelta(hours=1) < last:
+        cursor += timedelta(hours=1)
+        if cursor not in present:
+            missing.append(to_iso_z(cursor))
+    return missing
+
+
+def analyze_snapshot(snapshot: Any, *, gap_factor: float = 3.0) -> dict[str, Any]:
+    """Forensic summary of one entity's snapshot (chapter 5: footprint, gaps)."""
+    records = list(snapshot.states)
+    statistics_rows = list(snapshot.statistics)
+    gaps, median_spacing = _state_gaps(records, gap_factor=gap_factor)
+    statistics_gaps = _statistics_gaps(statistics_rows)
+    detected = scan_states(snapshot.entity_id, records)
+    unavailable = sum(1 for record in records if record.state in _UNAVAILABLE)
+
+    attributes_bytes = sum(len(str(record.attributes)) for record in records)
+    state_bytes = sum(len(record.state) + 80 for record in records)
+    statistics_bytes = len(statistics_rows) * 90
+
+    return {
+        "entity_id": snapshot.entity_id,
+        "window": snapshot.window.as_dict(),
+        "state_count": len(records),
+        "statistics_count": len(statistics_rows),
+        "first_state": records[0].ts if records else None,
+        "last_state": records[-1].ts if records else None,
+        "first_statistics": statistics_rows[0].ts if statistics_rows else None,
+        "last_statistics": statistics_rows[-1].ts if statistics_rows else None,
+        "unavailable_states": unavailable,
+        "median_state_interval_s": median_spacing,
+        "state_gaps": gaps,
+        "statistics_gaps": statistics_gaps,
+        "detected_events": events_as_dicts(detected),
+        "estimated_bytes": state_bytes + attributes_bytes + statistics_bytes,
+        "statistics_meta": [entry.as_dict() for entry in snapshot.statistics_meta],
+    }
