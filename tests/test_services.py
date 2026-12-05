@@ -203,3 +203,60 @@ def test_undo_without_receipt_is_rejected(tmp_path, monkeypatch) -> None:
         assert "no restore receipt" in str(err)
     else:  # pragma: no cover - defensive
         raise AssertionError("expected a validation error")
+
+
+def test_second_undo_of_the_same_receipt_is_rejected(tmp_path, monkeypatch) -> None:
+    """Receipts stay on disk, so a repeated undo must not silently "succeed"."""
+
+    class _Outcome:
+        receipt_id = "rst_x"
+        deleted_states = 0
+        deleted_attributes = 0
+        deleted_statistics = 0
+        removed_states_meta = False
+        removed_statistics_meta = False
+        applied_at = "2026-11-01T00:00:00Z"
+
+    from custom_components.entity_o_mat.recorder_writer import RestoreReceipt
+
+    receipt = RestoreReceipt(
+        receipt_id="rst_x",
+        entity_id="sensor.copy",
+        snapshot_id="abc",
+        applied_at="2026-11-01T00:00:00Z",
+        state_row_ids=(1, 2),
+    )
+
+    class _Store:
+        def __init__(self, _dir):
+            pass
+
+        def get(self, _receipt_id):
+            return receipt
+
+        def latest(self):
+            return receipt
+
+    monkeypatch.setattr(svc, "ReceiptStore", _Store)
+
+    async def _run_undo(fn, *args, **kwargs):
+        return _Outcome()
+
+    monkeypatch.setattr(svc, "recorder_executor", lambda hass: _run_undo)
+
+    class _Journal:
+        def __init__(self, _dir):
+            pass
+
+        def append(self, _entry):
+            return None
+
+    monkeypatch.setattr(svc, "FileJournal", _Journal)
+
+    hass = _Hass(tmp_path)
+    try:
+        asyncio.run(svc.async_handle_undo(hass, _Call(receipt_id="rst_x")))
+    except Exception as err:  # ServiceValidationError from the fake HA package
+        assert "nothing to undo" in str(err)
+    else:  # pragma: no cover - defensive
+        raise AssertionError("expected a validation error for a repeated undo")

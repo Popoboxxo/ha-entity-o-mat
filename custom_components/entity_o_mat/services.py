@@ -236,6 +236,20 @@ async def async_handle_undo(hass: Any, call: Any) -> dict[str, Any]:
         )
 
     outcome = await recorder_executor(hass)(undo_restore, hass, receipt)
+    if (
+        outcome.deleted_states == 0
+        and outcome.deleted_attributes == 0
+        and outcome.deleted_statistics == 0
+        and not outcome.removed_states_meta
+        and not outcome.removed_statistics_meta
+    ):
+        # Receipts are kept after a successful undo so `latest()` stays
+        # deterministic; a second undo would otherwise report a silent success
+        # although nothing was removed.
+        raise _validation_error(
+            f"nothing to undo for receipt {receipt.receipt_id!r} "
+            "(already undone, or its rows are gone)"
+        )
     entry = JournalEntry(
         ts=to_iso_z(datetime.now(tz=UTC)),
         action="undo",

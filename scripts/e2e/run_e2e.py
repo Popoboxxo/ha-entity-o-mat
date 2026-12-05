@@ -150,6 +150,9 @@ async def _token_is_valid(session: aiohttp.ClientSession, base_url: str, token: 
         return resp.status == 200
 
 
+_AUTH_HANDLER_TYPE = "homeassistant"
+
+
 async def _login_token(session: aiohttp.ClientSession, base_url: str) -> str:
     """Log in with the E2E owner credentials and return an access token."""
     client_id = base_url.rstrip("/") + "/"
@@ -157,7 +160,10 @@ async def _login_token(session: aiohttp.ClientSession, base_url: str) -> str:
         base_url + "/auth/login_flow",
         json={
             "client_id": client_id,
-            "handler": "homeassistant",
+            # HA 2026.11 expects the auth handler as a 2-tuple
+            # [provider_type, provider_name]; a bare string is rejected with
+            # 400 "expected a list at 'handler'".
+            "handler": [_AUTH_HANDLER_TYPE, None],
             "redirect_uri": client_id,
         },
     ) as resp:
@@ -389,6 +395,38 @@ async def run(args: argparse.Namespace) -> None:
         # Let the recorder commit its queue before writing rows for the target.
         await asyncio.sleep(3)
 
+        # Safety gate (I3): without confirm_write the restore stays plan-only
+        # and must not touch the recorder.
+        print("restore without confirm_write stays plan-only", flush=True)
+        planned = await harness.call(
+            "entity_o_mat",
+            "restore",
+            {
+                "snapshot_id": snapshot_id,
+                "entity_id": TARGET_ENTITY,
+                "dry_run": False,
+                "change_reason": "e2e gate probe",
+            },
+            response=True,
+        )
+        if planned.get("recorder_written"):
+            raise E2EFailure(f"restore wrote without confirm_write: {planned}")
+        probe = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": TARGET_ENTITY,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        if probe["counts"]["states"] != 0:
+            raise E2EFailure(
+                f"plan-only restore wrote rows into {TARGET_ENTITY}: {probe['counts']}"
+            )
+
         restore_payload = {
             "snapshot_id": snapshot_id,
             "entity_id": TARGET_ENTITY,
@@ -408,6 +446,18 @@ async def run(args: argparse.Namespace) -> None:
             f"{len(restore['receipt']['statistics_row_ids'])} statistics",
             flush=True,
         )
+
+        # Conflict guard: a second restore into the now-populated window must
+        # be refused instead of duplicating the timeline.
+        print("second restore into the populated window is refused", flush=True)
+        try:
+            await harness.call("entity_o_mat", "restore", restore_payload, response=True)
+        except E2EFailure:
+            pass
+        else:
+            raise E2EFailure(
+                "second restore into a populated window was accepted (duplicated states)"
+            )
 
         copy = await harness.call(
             "entity_o_mat",

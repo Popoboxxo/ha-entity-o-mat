@@ -18,6 +18,7 @@ Safety rules:
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -26,6 +27,12 @@ from .snapshot import Snapshot, StateRecord, to_iso_z
 
 _RECEIPT_VERSION = 1
 _DEFAULT_STATISTICS_INTERVAL = timedelta(hours=1)
+
+# Serialises the read-check-write section: the conflict guard and the insert
+# must not interleave between two executor threads, otherwise both can see an
+# empty window and write twice (TOCTOU). Process-local is sufficient — the
+# recorder DB is written through one HA process.
+_WRITE_LOCK = threading.Lock()
 
 
 class RestoreConflictError(RuntimeError):
@@ -145,7 +152,9 @@ def apply_snapshot(
     """Write a snapshot's states and statistics for ``entity_id``.
 
     Must run in the executor.  Raises :class:`RestoreConflictError` when the
-    target already has statistics inside the snapshot window.
+    target already owns **states or statistics** inside the snapshot window —
+    a restore never merges into existing rows, it only writes into a free
+    window (conflict strategies are a later phase).
     """
     from sqlalchemy import func, select  # noqa: PLC0415
 
@@ -160,7 +169,7 @@ def apply_snapshot(
     attribute_ids: list[int] = []
     statistics_ids: list[int] = []
 
-    with _session(hass) as session:
+    with _WRITE_LOCK, _session(hass) as session:
         states_meta = session.execute(
             select(StatesMeta).where(StatesMeta.entity_id == target)
         ).scalar_one_or_none()
@@ -169,6 +178,28 @@ def apply_snapshot(
             states_meta = StatesMeta(entity_id=target)
             session.add(states_meta)
             session.flush()
+
+        # A target that already owns state rows inside the window is refused:
+        # appending would silently duplicate the timeline (the copy would then
+        # no longer be diff-identical to the source, and undo could only remove
+        # the rows it wrote). This guard used to cover statistics only, so a
+        # states-only snapshot duplicated freely.
+        if snapshot.states and not states_meta_created:
+            existing_states = session.execute(
+                select(func.count())
+                .select_from(States)
+                .where(
+                    States.metadata_id == states_meta.metadata_id,
+                    States.last_updated_ts >= start_ts,
+                    States.last_updated_ts <= end_ts,
+                )
+            ).scalar_one()
+            if existing_states:
+                raise RestoreConflictError(
+                    f"{target} already has {existing_states} state rows in "
+                    f"{snapshot.window.start}..{snapshot.window.end}; "
+                    "choose another target entity or a window without data"
+                )
 
         statistics_meta = session.execute(
             select(StatisticsMeta).where(StatisticsMeta.statistic_id == statistic_id)

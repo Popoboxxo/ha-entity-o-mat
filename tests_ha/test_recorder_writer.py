@@ -152,3 +152,62 @@ def test_apply_reuses_existing_states_meta(session_factory) -> None:
 
     undo_restore(_Hass(), receipt)
     assert session.scalar(select(func.count()).select_from(StatesMeta)) == 1
+
+
+def _snapshot_without_statistics(entity_id: str = "sensor.source") -> Snapshot:
+    """Snapshot with states but no statistics (a plain states-only entity)."""
+    return Snapshot(
+        meta=SnapshotMeta(entity_id=entity_id, unique_id="u2"),
+        window=WINDOW,
+        states=generate_sensor(
+            entity_id,
+            WINDOW,
+            seed=7,
+            interval_s=600,
+            spec=SensorSpec(base=50, daily_amplitude=10, noise_sigma=1),
+        ),
+        statistics=(),
+        statistics_meta=(),
+    )
+
+
+def test_apply_refuses_states_conflict_without_statistics(session_factory) -> None:
+    """A states-only snapshot must not duplicate rows into a populated window.
+
+    Regression: the conflict guard used to check statistics only, so a second
+    restore of a statistics-free snapshot silently doubled the timeline
+    (365 -> 730 rows in the live E2E instance).
+    """
+    from homeassistant.components.recorder.db_schema import States
+
+    session = session_factory
+    hass = _Hass()
+    snapshot = _snapshot_without_statistics()
+
+    receipt = apply_snapshot(hass, snapshot, "sensor.copy")
+    written = session.scalar(select(func.count()).select_from(States))
+    assert written == len(snapshot.states)
+
+    with pytest.raises(RestoreConflictError):
+        apply_snapshot(hass, snapshot, "sensor.copy")
+
+    # The refusal is transactional: nothing was appended.
+    assert session.scalar(select(func.count()).select_from(States)) == written
+
+    undo_restore(hass, receipt)
+    assert session.scalar(select(func.count()).select_from(States)) == 0
+
+
+def test_apply_allows_restore_into_a_free_window(session_factory) -> None:
+    """A window without rows stays writable after another window was restored."""
+    from homeassistant.components.recorder.db_schema import States
+
+    session = session_factory
+    hass = _Hass()
+    snapshot = _snapshot_without_statistics()
+    apply_snapshot(hass, snapshot, "sensor.copy")
+    first = session.scalar(select(func.count()).select_from(States))
+
+    # Same snapshot, other target -> a free window, so this must work.
+    apply_snapshot(hass, snapshot, "sensor.copy_two")
+    assert session.scalar(select(func.count()).select_from(States)) == first * 2
