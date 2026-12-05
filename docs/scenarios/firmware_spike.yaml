@@ -1,0 +1,20 @@
+scenario: firmware_spike
+seed: 42
+window: [2026-11-01T00:00:00Z, 2026-11-01T06:00:00Z]
+resolution:
+  states: 10s
+  statistics: 5min
+entities:
+  - id: sensor.power_a
+    type: sensor
+    device_class: power
+    unit: W
+    signal:
+      resolution: 10s
+      base: 120
+      daily_amplitude: 60
+      noise_sigma: 3
+      spikes:
+        - at: 2026-11-01T03:00:00Z
+          value: 4200
+          width: 30s

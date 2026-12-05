@@ -357,7 +357,7 @@ Ablage: Index in `.storage/entity_o_mat/`, Blobs unter `entity_o_mat/snapshots/`
 
 ## 10. Offene Fragen / nächste Schritte
 
-1. Ziel-HA-Version festlegen (Recorder-Schema ändert sich zwischen Releases).
+1. ~~Ziel-HA-Version festlegen~~ — **entschieden: 2026.11** (Recorder-Schema v53; `db_schema.States/StateAttributes/StatesMeta/Statistics/StatisticsMeta`, Session via `session_scope(hass=..., read_only=True)`).
 2. Snapshot-Kompression: `gzip` vs. `zstd` — Hash-Stabilität prüfen.
 3. `states`-Splicing: Gap-Fill akzeptieren oder echte `old_state_id`-Rekonstruktion?
 4. Soll der Simulator dauerhaft als HACS-Test-Suite dienen oder auch als UI-Feature

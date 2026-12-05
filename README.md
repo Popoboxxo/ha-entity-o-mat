@@ -10,11 +10,12 @@ Historie (Kurzzeit-`states` und Langzeit-`statistics`).
 
 ## Status
 
-Konzeptphase mit lauffähigem HACS-Grundgerüst; **Phase 1 (Engine) ist angefangen**.
-Diskussionsgrundlage: [`docs/architekturkonzept.md`](docs/architekturkonzept.md).
+HACS-Grundgerüst mit lauffähiger **Phase 1 (Engine + Services)** und einem
+**Phase-2-Seed** (Szenarien + Ground-Truth-Scanner). Zielplattform ist
+**Home Assistant 2026.11**. Diskussionsgrundlage:
+[`docs/architekturkonzept.md`](docs/architekturkonzept.md).
 
-Der Engine-Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz
-testbar:
+Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
 
 | Modul | Inhalt |
 |---|---|
@@ -22,10 +23,23 @@ testbar:
 | `recorder_adapter.py` | Recorder-Zeilen → normalisiertes Modell; DB-Zugriff nur im Executor (I1) |
 | `simulator.py` | Deterministische synthetische Sensoren inkl. Spike/Dropout/Reset (Phase-1-Seed) |
 | `engine.py` | Plan → Dry-Run → Commit → Journal, `diff_snapshots`, Invariante I4 |
+| `storage.py` | Snapshot-Index + Append-only-JSONL-Journal in `.storage/entity_o_mat/` |
+| `services.py` | `entity_o_mat.snapshot` / `restore` / `diff` |
+| `scenario.py` | Szenario-YAML → Timelines + Ground Truth (Phase 2) |
+| `analysis.py` | Spike-/Dropout-/Reset-Scanner für den Ground-Truth-Vergleich |
 
-Noch nicht verdrahtet: die Services `snapshot`/`restore`/`diff` im Config Entry,
-der konkrete Recorder-SQL-Reader (hängt an der Ziel-HA-Version) und der
-Persistenz-Index in `.storage/entity_o_mat/`.
+**Services**
+
+- `entity_o_mat.snapshot` — liest `states` + `statistics` über den Recorder,
+  baut den Snapshot und legt ihn (nur bei `dry_run: false`) als Blob + Index +
+  Journal-Eintrag ab.
+- `entity_o_mat.restore` — lädt einen Snapshot und plant die Wiederherstellung.
+  **Phase 1 schreibt noch nicht in den Recorder**: der Plan wird validiert,
+  optional journalisiert und meldet `recorder_written: false`. Der Schreibpfad
+  folgt, sobald er gegen die geteilte HA-Testinstanz verifiziert ist.
+- `entity_o_mat.diff` — vergleicht zwei gespeicherte Snapshots.
+
+Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 
 ## Installation (HACS)
 
@@ -34,7 +48,7 @@ Persistenz-Index in `.storage/entity_o_mat/`.
 3. Integration „HA Entity-O-Mat" herunterladen und Home Assistant neu starten
 4. Einstellungen → Geräte & Dienste → Integration hinzufügen → „Entity-O-Mat"
 
-Minimale HA-Version: **2026.8.0** (siehe `hacs.json`).
+Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**.
 
 ## Struktur
 
@@ -44,22 +58,25 @@ custom_components/entity_o_mat/
 ├── const.py             # DOMAIN, Service-Keys
 ├── config_flow.py       # Single Config Entry (VERSION = 1)
 ├── snapshot.py          # Snapshot-Format v1 (deterministisch, I4)
-├── recorder_adapter.py  # Recorder-Zeilen ↔ Timeline, Executor-Pflicht (I1)
+├── recorder_adapter.py  # Recorder-Zeilen ↔ Timeline, 2026.11-Reader (I1)
 ├── simulator.py         # Deterministische synthetische Entitäten
 ├── engine.py            # Plan/Dry-Run/Commit/Journal, Diff
+├── storage.py           # Snapshot-Index + Journal
+├── services.py          # snapshot/restore/diff-Handler + Registrierung
+├── scenario.py          # Szenario-YAML + Ground Truth (Phase 2)
+├── analysis.py          # Spike-/Dropout-/Reset-Scanner (Phase 2)
 ├── strings.json         # Übersetzungs-Master
 ├── translations/en.json
 ├── services.yaml        # UI-Beschreibung der Services
 └── manifest.json
 tests/                   # HA-freie Unit-Tests (Fake-Package in conftest.py)
 docs/architekturkonzept.md
+docs/scenarios/          # Beispiel-Szenarien (firmware_spike, meter_reset)
 .meta-config/project.yaml
 .agent-meta/              # agent-meta v2.0.0-beta.9 (Git-Submodule, Tag gepinnt)
 ```
 
-Aktuell registriert die Integration einen `entity_o_mat.ping`-Service als
-Liveness-Check. Die Engine-Module sind noch nicht an die Services angeschlossen;
-sie folgen der Roadmap im Architekturkonzept.
+Neben den drei Engine-Services bleibt `entity_o_mat.ping` als Liveness-Check bestehen.
 
 ## Entwicklung
 

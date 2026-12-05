@@ -77,9 +77,10 @@ class BinarySensorSpec:
     max_dwell_s: int = 1800
 
 
-def _parse_ts(value: str) -> datetime:
-    text = value.replace("Z", "+00:00")
-    parsed = datetime.fromisoformat(text)
+def _parse_ts(value: str | datetime | float) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    parsed = datetime.fromisoformat(to_iso_z(value).replace("Z", "+00:00"))
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 

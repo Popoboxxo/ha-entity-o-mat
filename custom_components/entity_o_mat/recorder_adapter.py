@@ -59,7 +59,15 @@ class EntityTimeline:
 
 
 def _timestamp(row: Mapping[str, Any]) -> str:
-    for key in ("last_changed_ts", "start_ts", "ts", "last_changed", "start"):
+    for key in (
+        "last_updated_ts",
+        "last_changed_ts",
+        "start_ts",
+        "ts",
+        "last_updated",
+        "last_changed",
+        "start",
+    ):
         if key in row and row[key] is not None:
             return to_iso_z(row[key])
     raise ValueError(f"row has no supported timestamp column: {sorted(row)}")
@@ -197,3 +205,141 @@ def _fetch_all(
 def recorder_epoch_to_iso(value: float) -> str:
     """Convert a recorder epoch timestamp (UTC seconds) to canonical ISO-8601."""
     return to_iso_z(datetime.fromtimestamp(value, tz=UTC))
+
+
+def _window_epochs(window: Window) -> tuple[float, float]:
+    start = datetime.fromisoformat(window.start.replace("Z", "+00:00"))
+    end = datetime.fromisoformat(window.end.replace("Z", "+00:00"))
+    return start.timestamp(), end.timestamp()
+
+
+class SqliteRecorderReader:
+    """Concrete reader against the Home Assistant 2026.11 recorder schema.
+
+    All imports of Home Assistant and SQLAlchemy happen lazily so the module
+    stays importable in the HA-free unit-test environment.  Every method is
+    synchronous and must be called from inside ``async_add_executor_job``
+    (invariant I1); :func:`async_load_entity` is the supported entry point.
+    """
+
+    def __init__(self, hass: Any) -> None:
+        self._hass = hass
+
+    @staticmethod
+    def _models() -> tuple[Any, Any, Any, Any, Any]:
+        from homeassistant.components.recorder.db_schema import (  # noqa: PLC0415
+            StateAttributes,
+            States,
+            StatesMeta,
+            Statistics,
+            StatisticsMeta,
+        )
+
+        return States, StateAttributes, StatesMeta, Statistics, StatisticsMeta
+
+    def _session(self) -> Any:
+        from homeassistant.helpers.recorder import session_scope  # noqa: PLC0415
+
+        return session_scope(hass=self._hass, read_only=True)
+
+    def fetch_states(self, entity_id: str, window: Window) -> Sequence[Mapping[str, Any]]:
+        from sqlalchemy import select  # noqa: PLC0415
+
+        States, StateAttributes, StatesMeta, _, _ = self._models()
+        start_ts, end_ts = _window_epochs(window)
+        stmt = (
+            select(
+                States.state,
+                States.last_updated_ts,
+                States.last_changed_ts,
+                StateAttributes.shared_attrs,
+            )
+            .join(StatesMeta, States.metadata_id == StatesMeta.metadata_id)
+            .outerjoin(StateAttributes, States.attributes_id == StateAttributes.attributes_id)
+            .where(
+                StatesMeta.entity_id == entity_id,
+                States.last_updated_ts >= start_ts,
+                States.last_updated_ts <= end_ts,
+            )
+            .order_by(States.last_updated_ts)
+        )
+        with self._session() as session:
+            return [dict(row._mapping) for row in session.execute(stmt)]
+
+    def fetch_statistics(self, statistic_id: str, window: Window) -> Sequence[Mapping[str, Any]]:
+        from sqlalchemy import select  # noqa: PLC0415
+
+        _, _, _, Statistics, StatisticsMeta = self._models()
+        start_ts, end_ts = _window_epochs(window)
+        stmt = (
+            select(
+                Statistics.start_ts,
+                Statistics.mean,
+                Statistics.min,
+                Statistics.max,
+                Statistics.state,
+                Statistics.sum,
+            )
+            .join(StatisticsMeta, Statistics.metadata_id == StatisticsMeta.id)
+            .where(
+                StatisticsMeta.statistic_id == statistic_id,
+                Statistics.start_ts >= start_ts,
+                Statistics.start_ts <= end_ts,
+            )
+            .order_by(Statistics.start_ts)
+        )
+        with self._session() as session:
+            return [dict(row._mapping) for row in session.execute(stmt)]
+
+    def fetch_statistics_meta(self, statistic_id: str) -> Mapping[str, Any] | None:
+        from sqlalchemy import select  # noqa: PLC0415
+
+        _, _, _, _, StatisticsMeta = self._models()
+        stmt = select(
+            StatisticsMeta.statistic_id,
+            StatisticsMeta.unit_of_measurement,
+            StatisticsMeta.has_sum,
+            StatisticsMeta.source,
+        ).where(StatisticsMeta.statistic_id == statistic_id)
+        with self._session() as session:
+            row = session.execute(stmt).first()
+            return None if row is None else dict(row._mapping)
+
+
+def read_restore_state(hass: Any, entity_id: str) -> StateRecord | None:
+    """Read the restored state (``.storage/core.restore_state``) in memory.
+
+    ``RestoreStateData`` is an in-memory cache, so this needs no executor hop
+    and performs no database access.
+    """
+    from homeassistant.helpers.restore_state import (  # noqa: PLC0415
+        async_get as async_get_restore_state,
+    )
+
+    stored = async_get_restore_state(hass).async_get_stored_state(entity_id)
+    if stored is None:
+        return None
+    state = stored.state
+    return StateRecord(
+        ts=to_iso_z(state.last_updated),
+        state=state.state,
+        attributes=dict(state.attributes),
+    )
+
+
+def read_entity_meta(hass: Any, entity_id: str) -> SnapshotMeta:
+    """Build snapshot meta from the entity registry plus the live state."""
+    from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+    entry = er.async_get(hass).async_get(entity_id)
+    state = hass.states.get(entity_id)
+    attributes = dict(state.attributes) if state is not None else {}
+    payload: dict[str, Any] = {
+        "unique_id": getattr(entry, "unique_id", None),
+        "original_name": getattr(entry, "original_name", None),
+        "name": getattr(entry, "name", None),
+        "area_id": getattr(entry, "area_id", None),
+        "unit_of_measurement": attributes.get("unit_of_measurement"),
+        "device_class": attributes.get("device_class"),
+    }
+    return meta_from_registry_entry(entity_id, payload)

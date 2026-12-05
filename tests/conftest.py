@@ -68,6 +68,9 @@ _FAKE_MODULES: dict[str, types.ModuleType] = {
         HomeAssistant=HomeAssistant,
         ServiceCall=ServiceCall,
         callback=callback,
+        SupportsResponse=type(
+            "SupportsResponse", (), {"NONE": "none", "OPTIONAL": "optional", "ONLY": "only"}
+        ),
     ),
     "homeassistant.config_entries": _module(
         "homeassistant.config_entries",

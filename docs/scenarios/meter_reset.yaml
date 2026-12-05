@@ -1,0 +1,18 @@
+scenario: meter_reset
+seed: 7
+window: [2026-11-01T00:00:00Z, 2026-11-01T06:00:00Z]
+resolution:
+  states: 10min
+  statistics: 5min
+entities:
+  - id: sensor.energy_a
+    type: sensor
+    device_class: energy
+    unit: kWh
+    signal:
+      resolution: 10min
+      base: 120
+      daily_amplitude: 60
+      noise_sigma: 3
+      reset_at:
+        - 2026-11-01T03:00:00Z

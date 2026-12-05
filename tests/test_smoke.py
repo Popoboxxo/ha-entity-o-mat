@@ -21,7 +21,7 @@ class _Services:
     def has_service(self, domain: str, service: str) -> bool:
         return (domain, service) in self.registered
 
-    def async_register(self, domain, service, schema, service_func) -> None:
+    def async_register(self, domain, service, schema, service_func, **kwargs) -> None:
         self.registered[(domain, service)] = (schema, service_func)
 
 
