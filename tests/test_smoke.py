@@ -39,7 +39,7 @@ def test_manifest_matches_scaffold() -> None:
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert manifest["domain"] == DOMAIN
     assert manifest["config_flow"] is True
-    assert manifest["version"] == "0.0.1"
+    assert manifest["version"] == "0.0.2"
 
 
 def test_config_flow_creates_single_entry() -> None:

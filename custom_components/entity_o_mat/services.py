@@ -704,7 +704,7 @@ async def async_handle_simulate(hass: Any, call: Any) -> dict[str, Any]:
     scenario = _scenario_from_call(hass, data)
     dry_run = bool(data.get("dry_run", True))
     confirm_write = bool(data.get("confirm_write", False))
-    write_state = bool(data.get("write_state", False))
+    write_state = bool(data.get("write_state", True))
 
     if dry_run or not confirm_write:
         planned = await async_start(hass, scenario, dry_run=True)
@@ -849,7 +849,7 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("run_id"): str,
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
-                vol.Optional("write_state", default=False): bool,
+                vol.Optional("write_state", default=True): bool,
             }
         ),
         SERVICE_DIFF: vol.Schema(

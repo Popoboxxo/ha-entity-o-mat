@@ -41,6 +41,24 @@ class EntityOMatPanel extends HTMLElement {
           <select id="snapshots"></select>
           <button id="preview">Preview restore</button>
         </div>
+        <div class="row">
+          <span>Simulation:</span>
+          <select id="preset">
+            <option value="firmware_spike">firmware_spike</option>
+            <option value="meter_reset">meter_reset</option>
+            <option value="hardware_swap">hardware_swap</option>
+            <option value="dst_transition">dst_transition</option>
+            <option value="flapping_sensor">flapping_sensor</option>
+            <option value="load_test">load_test</option>
+          </select>
+          <button id="simStart">Start</button>
+          <button id="simStop">Stop latest</button>
+          <button id="simCompare">Compare latest</button>
+        </div>
+        <table>
+          <thead><tr><th>Run</th><th>Scenario</th><th>Entities</th><th>Started</th></tr></thead>
+          <tbody id="runRows"><tr><td colspan="4">No active simulation.</td></tr></tbody>
+        </table>
         <div class="legend">
           <span><span class="dot" style="background:#03a9f4"></span>states</span>
           <span><span class="dot" style="background:#ff9800"></span>statistics mean</span>
@@ -61,6 +79,9 @@ class EntityOMatPanel extends HTMLElement {
     this.querySelector("#snapshots").addEventListener("change", (event) => {
       if (event.target.value) this._loadTimeline(event.target.value);
     });
+    this.querySelector("#simStart").addEventListener("click", () => this._simStart());
+    this.querySelector("#simStop").addEventListener("click", () => this._simStop());
+    this.querySelector("#simCompare").addEventListener("click", () => this._simCompare());
   }
 
   _entity() { return this.querySelector("#entity").value.trim(); }
@@ -127,6 +148,60 @@ class EntityOMatPanel extends HTMLElement {
       </table>`;
   }
 
+  async _simStart() {
+    const preset = this.querySelector("#preset").value;
+    try {
+      const result = await this._hass.callService(
+        "entity_o_mat", "simulate",
+        { action: "start", preset, seed: 42, dry_run: false, confirm_write: true },
+        undefined, true, true,
+      );
+      this._print(result.response || result);
+      await this._loadRuns();
+    } catch (err) { this._print({ error: String(err) }); }
+  }
+
+  async _simStop() {
+    const run = (this._runs || [])[(this._runs || []).length - 1];
+    if (!run) return this._print({ error: "no active simulation" });
+    try {
+      const result = await this._hass.callService(
+        "entity_o_mat", "simulate", { action: "stop", run_id: run.run_id },
+        undefined, true, true,
+      );
+      this._print(result.response || result);
+      await this._loadRuns();
+    } catch (err) { this._print({ error: String(err) }); }
+  }
+
+  async _simCompare() {
+    const run = (this._runs || [])[(this._runs || []).length - 1];
+    if (!run) return this._print({ error: "no active simulation" });
+    try {
+      const result = await this._hass.callService(
+        "entity_o_mat", "simulate", { action: "compare", run_id: run.run_id },
+        undefined, true, true,
+      );
+      this._print(result.response || result);
+    } catch (err) { this._print({ error: String(err) }); }
+  }
+
+  async _loadRuns() {
+    try {
+      const result = await this._hass.callService(
+        "entity_o_mat", "simulate", { action: "query" }, undefined, true, true,
+      );
+      this._runs = (result.response || result).runs || [];
+      this.querySelector("#runRows").innerHTML = this._runs.map((run) => `
+        <tr>
+          <td>${run.run_id}</td>
+          <td>${run.scenario}</td>
+          <td>${run.entity_ids.length}</td>
+          <td>${run.started_at}</td>
+        </tr>`).join("") || "<tr><td colspan='4'>No active simulation.</td></tr>";
+    } catch (err) { this._print({ error: String(err) }); }
+  }
+
   async _load() {
     try {
       const snapshots = await this._hass.callWS({ type: "entity_o_mat/list_snapshots" });
@@ -143,6 +218,7 @@ class EntityOMatPanel extends HTMLElement {
         .map((item) => `<option value="${item.snapshot_id}">${item.entity_id} · ${item.snapshot_id.slice(0, 8)}</option>`)
         .join("");
       if (snapshots.length) await this._loadTimeline(snapshots[snapshots.length - 1].snapshot_id);
+      await this._loadRuns();
     } catch (err) { this._print({ error: String(err) }); }
   }
 

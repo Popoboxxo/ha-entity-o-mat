@@ -247,6 +247,12 @@ def _create_sim_registry(
 
     registry = er.async_get(hass)
     domain, _, object_id = snapshot.entity_id.partition(".")
+    config_entry = None
+    try:
+        entries = hass.config_entries.async_entries(DOMAIN)
+        config_entry = entries[0] if entries else None
+    except Exception:  # pragma: no cover - defensive
+        config_entry = None
     entry = registry.async_get_or_create(
         domain,
         platform=DOMAIN,
@@ -254,6 +260,7 @@ def _create_sim_registry(
         suggested_object_id=object_id,
         original_name=snapshot.meta.name,
         original_device_class=snapshot.meta.device_class,
+        config_entry=config_entry,
     )
     updates: dict[str, Any] = {
         "name": snapshot.meta.name,
@@ -271,16 +278,17 @@ def _runs(hass: Any) -> dict[str, SimulationRun]:
     return hass.data.setdefault(DOMAIN, {}).setdefault(SIMULATIONS_KEY, {})
 
 
-def _ensure_loaded(hass: Any) -> None:
+async def async_load_runs(hass: Any) -> None:
+    """Restore persisted runs once, off the event loop."""
+    persisted = await hass.async_add_executor_job(load_runs, hass)
     runs = _runs(hass)
-    for payload in load_runs(hass):
+    for payload in persisted:
         run_id = payload.get("run_id")
         if run_id and run_id not in runs:
             runs[run_id] = SimulationRun.from_dict(payload)
 
 
 def list_runs(hass: Any) -> list[SimulationRun]:
-    _ensure_loaded(hass)
     return sorted(_runs(hass).values(), key=lambda run: run.started_at)
 
 
@@ -363,7 +371,6 @@ async def async_start(
 
 async def async_stop(hass: Any, run_id: str) -> dict[str, Any]:
     """Remove registry entries, recorder rows and live states of a run."""
-    _ensure_loaded(hass)
     runs = _runs(hass)
     run = runs.get(run_id)
     if run is None:

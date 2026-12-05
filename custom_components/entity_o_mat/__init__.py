@@ -53,6 +53,12 @@ def _register_panel(hass: HomeAssistant) -> None:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up a single Entity-O-Mat config entry."""
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {}
+    try:
+        from .simulation import async_load_runs  # noqa: PLC0415
+
+        await async_load_runs(hass)
+    except Exception as err:  # pragma: no cover - defensive
+        _LOGGER.warning("could not restore simulation runs: %s", err)
     forward = getattr(hass, "config_entries", None)
     if forward is not None and hasattr(forward, "async_forward_entry_setups"):
         await forward.async_forward_entry_setups(entry, PLATFORMS)

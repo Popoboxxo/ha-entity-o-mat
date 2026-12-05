@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.0.2] — 2026-12-05
+
+### Fixed
+
+- `simulate` now creates live entities by default (`write_state` default was
+  still `false` in the service schema, although the YAML said `true`).
+- Simulation registry entries are created with the integration's config entry,
+  so the `sensor`/`binary_sensor` platform links them to the live entity.
+- Persisted simulation runs are loaded off the event loop at startup (removes
+  a blocking-I/O warning during `simulate query/stop`).
+
+### Added
+
+- Panel: simulation section with preset picker, start, stop-latest and
+  compare-latest, plus a table of active runs.
+
 ## [0.0.1] — 2026-12-05 — first technical preview
 
 First public release. This is an **early preview**, not production-ready.
