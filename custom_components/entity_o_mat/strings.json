@@ -324,6 +324,30 @@
         "write_state": {
           "name": "Mirror state machine",
           "description": "Create a live entity object for every simulated entity."
+        },
+        "entities": {
+          "name": "Entities",
+          "description": "Per-entity simulation configuration."
+        },
+        "name": {
+          "name": "Scenario name",
+          "description": "Name for an inline entities scenario."
+        },
+        "start": {
+          "name": "Window start",
+          "description": "ISO-8601 start."
+        },
+        "end": {
+          "name": "Window end",
+          "description": "ISO-8601 end."
+        },
+        "entity_id": {
+          "name": "Entity",
+          "description": "Entity to toggle."
+        },
+        "enabled": {
+          "name": "Enabled",
+          "description": "Target state for toggle_entity."
         }
       }
     },

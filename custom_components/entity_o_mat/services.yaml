@@ -395,6 +395,8 @@ simulate:
             - stop
             - query
             - compare
+            - presets
+            - toggle_entity
     preset:
       name: Preset
       description: Built-in scenario (firmware_spike, meter_reset, hardware_swap, dst_transition, flapping_sensor, load_test).
@@ -417,6 +419,40 @@ simulate:
       description: YAML file below <config>/entity_o_mat/scenarios/.
       selector:
         text:
+    entities:
+      name: Entities
+      description: >-
+        Per-entity configuration for this run. Each entry has id, type,
+        device_class, unit, enabled, behavior (spike/reset/dropout/flapping)
+        and a signal mapping (base, daily_amplitude, resolution, ...).
+      selector:
+        object:
+    name:
+      name: Scenario name
+      description: Name for an inline entities scenario.
+      selector:
+        text:
+    start:
+      name: Window start
+      description: ISO-8601 start (default now - 2h).
+      selector:
+        text:
+    end:
+      name: Window end
+      description: ISO-8601 end (default now).
+      selector:
+        text:
+    entity_id:
+      name: Entity
+      description: Entity to enable/disable for action toggle_entity.
+      selector:
+        text:
+    enabled:
+      name: Enabled
+      description: Target state for action toggle_entity.
+      default: true
+      selector:
+        boolean:
     seed:
       name: Seed
       default: 42

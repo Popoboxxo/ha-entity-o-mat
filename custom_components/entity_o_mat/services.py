@@ -78,11 +78,14 @@ from .sanitize import SanitizeOptions, sanitize_snapshot
 from .scenario import parse_scenario
 from .simulation import (
     async_compare,
+    async_set_entity_enabled,
     async_start,
     async_stop,
     builtin_scenario,
     list_runs,
     load_scenario_file,
+    preset_names,
+    scenario_configs,
 )
 from .snapshot import (
     Snapshot,
@@ -871,6 +874,19 @@ async def async_handle_simulate(hass: Any, call: Any) -> dict[str, Any]:
     if action == "query":
         return {"runs": [run.as_dict() for run in list_runs(hass)]}
 
+    if action == "presets":
+        return {
+            "presets": {
+                name: {"entities": scenario_configs(builtin_scenario(name))}
+                for name in preset_names()
+            }
+        }
+
+    if action == "toggle_entity":
+        run = _run_from_call(hass, data)
+        enabled = bool(data.get("enabled", True))
+        return await async_set_entity_enabled(hass, run, str(data["entity_id"]), enabled)
+
     if action in ("stop", "compare"):
         run_id = data.get("run_id")
         runs = {run.run_id: run for run in list_runs(hass)}
@@ -906,8 +922,86 @@ async def async_handle_simulate(hass: Any, call: Any) -> dict[str, Any]:
     return response
 
 
+def _run_from_call(hass: Any, data: dict[str, Any]) -> Any:
+    runs = {run.run_id: run for run in list_runs(hass)}
+    run_id = data.get("run_id")
+    if run_id is None:
+        if not runs:
+            raise _validation_error("no simulation run is active")
+        run_id = sorted(runs)[-1]
+    run = runs.get(run_id)
+    if run is None:
+        raise _validation_error(f"unknown simulation run {run_id!r}")
+    return run
+
+
+def _inject_behavior(signal: dict[str, Any], config: dict[str, Any], window: list[str]) -> None:
+    """Turn a high-level behavior into absolute scenario events."""
+    from datetime import timedelta  # noqa: PLC0415
+
+    behavior = str(config.get("behavior") or "")
+    if not behavior:
+        return
+    start = _parse_ts(window[0])
+    end = _parse_ts(window[1])
+    midpoint = start + (end - start) / 2
+    if behavior == "spike":
+        base = float(signal.get("base", 100))
+        signal.setdefault("spikes", []).append(
+            {
+                "at": to_iso_z(midpoint),
+                "value": float(config.get("spike_value") or base * 4),
+                "width": "30s",
+            }
+        )
+    elif behavior == "reset":
+        signal.setdefault("reset_at", []).append(to_iso_z(midpoint))
+    elif behavior == "dropout":
+        signal.setdefault("dropouts", []).append(
+            {
+                "from": to_iso_z(midpoint),
+                "to": to_iso_z(midpoint + timedelta(seconds=90)),
+            }
+        )
+    elif behavior == "flapping":
+        signal.setdefault("on_probability", 0.5)
+        signal.setdefault("min_dwell", "15s")
+        signal.setdefault("max_dwell", "2min")
+
+
 def _scenario_from_call(hass: Any, data: dict[str, Any]) -> Any:
     from datetime import timedelta  # noqa: PLC0415
+
+    entities = data.get("entities")
+    if isinstance(entities, list) and entities:
+        now = datetime.now(tz=UTC)
+        window = data.get("window")
+        if not isinstance(window, (list, tuple)) or len(window) != 2:
+            start = data.get("start")
+            end = data.get("end")
+            window = [
+                to_iso_z(_parse_ts(start)) if start else to_iso_z(now - timedelta(hours=2)),
+                to_iso_z(_parse_ts(end)) if end else to_iso_z(now),
+            ]
+        normalized: list[dict[str, Any]] = []
+        for item in entities:
+            if not isinstance(item, dict) or not item.get("id"):
+                raise _validation_error("every simulation entity needs an 'id'")
+            config = dict(item)
+            config.setdefault("type", "sensor")
+            config.setdefault("enabled", True)
+            signal = dict(config.get("signal") or {})
+            _inject_behavior(signal, config, list(window))
+            config["signal"] = signal
+            normalized.append(config)
+        return parse_scenario(
+            {
+                "scenario": data.get("name") or "custom",
+                "seed": int(data.get("seed", 42)),
+                "window": list(window),
+                "entities": normalized,
+            }
+        )
 
     scenario = data.get("scenario")
     if isinstance(scenario, dict):
@@ -1215,6 +1309,13 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("scenario"): vol.Any(str, dict),
                 vol.Optional("preset"): str,
                 vol.Optional("scenario_file"): str,
+                vol.Optional("entities"): vol.All(list, [dict]),
+                vol.Optional("name"): str,
+                vol.Optional("start"): str,
+                vol.Optional("end"): str,
+                vol.Optional("window"): vol.All(list, [str]),
+                vol.Optional("entity_id"): str,
+                vol.Optional("enabled", default=True): bool,
                 vol.Optional("seed", default=42): int,
                 vol.Optional("run_id"): str,
                 vol.Optional("dry_run", default=True): bool,

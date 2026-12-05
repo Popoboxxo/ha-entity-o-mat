@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ from .runtime_manager import (
     async_add_runtime_entity,
     async_remove_runtime_entity,
 )
-from .scenario import GroundTruth, Scenario, parse_scenario
+from .scenario import GroundTruth, Scenario, ScenarioEntity, parse_scenario
 from .snapshot import Snapshot, SnapshotMeta, to_iso_z
 from .storage import FileJournal
 
@@ -50,6 +50,7 @@ class SimulationRun:
     ground_truth: tuple[dict[str, Any], ...]
     window_start: str = ""
     window_end: str = ""
+    entity_configs: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> SimulationRun:
@@ -64,6 +65,7 @@ class SimulationRun:
             ground_truth=tuple(payload.get("ground_truth", ())),
             window_start=payload.get("window_start", ""),
             window_end=payload.get("window_end", ""),
+            entity_configs=tuple(dict(item) for item in payload.get("entity_configs", ())),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -78,6 +80,7 @@ class SimulationRun:
             "ground_truth": list(self.ground_truth),
             "window_start": self.window_start,
             "window_end": self.window_end,
+            "entity_configs": [dict(item) for item in self.entity_configs],
         }
 
 
@@ -212,30 +215,103 @@ _PRESETS = {
 }
 
 
-def _snapshots_for_run(
-    scenario: Scenario, run_id: str
-) -> list[tuple[str, Snapshot, str, str | None]]:
-    """Map scenario entities into the sim namespace and build snapshots."""
-    timelines = scenario.build()
-    planned: list[tuple[str, Snapshot, str, str | None]] = []
+def preset_names() -> list[str]:
+    """Return the available built-in preset names."""
+    return sorted(_PRESETS)
+
+
+def scenario_configs(scenario: Scenario) -> list[dict[str, Any]]:
+    """Serialize a scenario's entities for the panel configuration editor."""
+    return [
+        {
+            "id": entity.entity_id,
+            "type": entity.entity_type,
+            "device_class": entity.device_class,
+            "unit": entity.unit,
+            "enabled": entity.enabled,
+            "signal": dict(entity.signal),
+        }
+        for entity in scenario.entities
+    ]
+
+
+def _entity_configs(scenario: Scenario, run_id: str) -> list[dict[str, Any]]:
+    configs: list[dict[str, Any]] = []
     for index, entity in enumerate(scenario.entities):
         domain, _, object_id = entity.entity_id.partition(".")
         target = f"{domain}.sim_{scenario.name}_{run_id}_{object_id}"
-        records = timelines[entity.entity_id]
-        snapshot = Snapshot(
-            meta=SnapshotMeta(
-                entity_id=target,
-                unique_id=f"sim_{scenario.name}_{run_id}_{index}",
-                name=f"Sim {scenario.name} {object_id}",
-                unit_of_measurement=entity.unit,
-                device_class=entity.device_class,
-            ),
-            window=scenario.window,
-            states=records,
-            restore_state=records[-1] if records else None,
+        configs.append(
+            {
+                "entity_id": target,
+                "source_entity_id": entity.entity_id,
+                "index": index,
+                "unique_id": f"sim_{scenario.name}_{run_id}_{index}",
+                "name": f"Sim {scenario.name} {object_id}",
+                "type": entity.entity_type,
+                "device_class": entity.device_class,
+                "unit": entity.unit,
+                "signal": dict(entity.signal),
+                "enabled": entity.enabled,
+            }
         )
-        planned.append((target, snapshot, entity.unit or "", entity.device_class))
-    return planned
+    return configs
+
+
+def _snapshot_for_config(
+    scenario: Scenario,
+    config: dict[str, Any],
+    records: tuple[Any, ...],
+) -> Snapshot:
+    return Snapshot(
+        meta=SnapshotMeta(
+            entity_id=config["entity_id"],
+            unique_id=config["unique_id"],
+            name=config.get("name"),
+            unit_of_measurement=config.get("unit"),
+            device_class=config.get("device_class"),
+        ),
+        window=scenario.window,
+        states=records,
+        restore_state=records[-1] if records else None,
+    )
+
+
+def _scenario_entity(config: dict[str, Any]) -> ScenarioEntity:
+    return ScenarioEntity(
+        entity_id=config["source_entity_id"],
+        entity_type=config.get("type", "sensor"),
+        device_class=config.get("device_class"),
+        unit=config.get("unit"),
+        signal=dict(config.get("signal") or {}),
+        enabled=True,
+    )
+
+
+def _records_for_config(run: SimulationRun, config: dict[str, Any]) -> tuple[Any, ...]:
+    from .snapshot import Window  # noqa: PLC0415
+
+    window = Window(run.window_start, run.window_end)
+    scenario = Scenario(
+        name=run.scenario,
+        seed=run.seed,
+        window=window,
+        interval_s=10,
+        entities=(_scenario_entity(config),),
+    )
+    return scenario.build()[config["source_entity_id"]]
+
+
+def _snapshots_for_run(scenario: Scenario, run_id: str) -> list[tuple[dict[str, Any], Snapshot]]:
+    """Map scenario entities into the sim namespace and build snapshots."""
+    timelines = scenario.build()
+    configs = _entity_configs(scenario, run_id)
+    return [
+        (
+            config,
+            _snapshot_for_config(scenario, config, timelines[config["source_entity_id"]]),
+        )
+        for config in configs
+    ]
 
 
 def _create_sim_registry(
@@ -292,6 +368,53 @@ def list_runs(hass: Any) -> list[SimulationRun]:
     return sorted(_runs(hass).values(), key=lambda run: run.started_at)
 
 
+def _ground_truth(scenario: Scenario, configs: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    mapping = {config["source_entity_id"]: config["entity_id"] for config in configs}
+    truth = GroundTruth.from_scenario(scenario)
+    return tuple(
+        {
+            "kind": event.kind,
+            "entity_id": mapping.get(event.entity_id, event.entity_id),
+            "at": event.at,
+            "until": event.until,
+            "value": event.value,
+        }
+        for event in truth.events
+    )
+
+
+async def _materialize_entity(
+    hass: Any,
+    snapshot: Snapshot,
+    config: dict[str, Any],
+    run_id: str,
+    *,
+    write_state: bool,
+) -> str:
+    """Create registry + recorder rows + live entity for one config."""
+    created_entity = _create_sim_registry(hass, snapshot, config["unique_id"])
+    await recorder_executor(hass)(apply_snapshot, hass, snapshot, created_entity, write_state)
+    if write_state and snapshot.restore_state is not None:
+        domain = created_entity.partition(".")[0]
+        if domain in ("sensor", "binary_sensor"):
+            await async_add_runtime_entity(
+                hass,
+                RuntimeEntitySpec(
+                    entity_id=created_entity,
+                    unique_id=config["unique_id"],
+                    name=snapshot.meta.name or created_entity,
+                    state=snapshot.restore_state.state,
+                    platform=domain,
+                    attributes=dict(snapshot.restore_state.attributes),
+                    unit_of_measurement=snapshot.meta.unit_of_measurement,
+                    device_class=snapshot.meta.device_class,
+                    kind="simulation",
+                    run_id=run_id,
+                ),
+            )
+    return created_entity
+
+
 async def async_start(
     hass: Any,
     scenario: Scenario,
@@ -302,59 +425,47 @@ async def async_start(
     """Create (or plan) a simulation run."""
     run_id = uuid.uuid4().hex[:8]
     planned = _snapshots_for_run(scenario, run_id)
-    ground_truth = GroundTruth.from_scenario(scenario)
+    configs = [dict(config) for config, _snapshot in planned]
+
     run = SimulationRun(
         run_id=run_id,
         scenario=scenario.name,
         seed=scenario.seed,
         started_at=to_iso_z(datetime.now(tz=UTC)),
         dry_run=dry_run,
-        entity_ids=tuple(target for target, _, _, _ in planned),
-        state_counts=tuple(len(snapshot.states) for _, snapshot, _, _ in planned),
-        ground_truth=tuple(
-            {
-                "kind": event.kind,
-                "entity_id": _sim_entity_id(scenario.name, run_id, event.entity_id),
-                "at": event.at,
-                "until": event.until,
-                "value": event.value,
-            }
-            for event in ground_truth.events
-        ),
+        entity_ids=(),
+        state_counts=(),
+        ground_truth=(),
         window_start=scenario.window.start,
         window_end=scenario.window.end,
+        entity_configs=tuple(configs),
     )
 
+    enabled = [(config, snapshot) for config, snapshot in planned if config.get("enabled", True)]
+    if not enabled:
+        raise ValueError("scenario has no enabled entities")
+
     if dry_run:
-        return run
+        return replace(
+            run,
+            entity_ids=tuple(config["entity_id"] for config, _ in enabled),
+            state_counts=tuple(len(snapshot.states) for _, snapshot in enabled),
+            ground_truth=_ground_truth(scenario, configs),
+        )
 
     created: list[str] = []
+    active_ids: list[str] = []
+    state_counts: list[int] = []
     try:
-        for index, (_target, snapshot, _unit, _device_class) in enumerate(planned):
-            unique_id = f"sim_{scenario.name}_{run_id}_{index}"
-            created_entity = _create_sim_registry(hass, snapshot, unique_id)
-            created.append(created_entity)
-            await recorder_executor(hass)(
-                apply_snapshot, hass, snapshot, created_entity, write_state
+        for config, snapshot in enabled:
+            created_entity = await _materialize_entity(
+                hass, snapshot, config, run_id, write_state=write_state
             )
-            if write_state and snapshot.restore_state is not None:
-                domain = created_entity.partition(".")[0]
-                if domain in ("sensor", "binary_sensor"):
-                    await async_add_runtime_entity(
-                        hass,
-                        RuntimeEntitySpec(
-                            entity_id=created_entity,
-                            unique_id=unique_id,
-                            name=snapshot.meta.name or created_entity,
-                            state=snapshot.restore_state.state,
-                            platform=domain,
-                            attributes=dict(snapshot.restore_state.attributes),
-                            unit_of_measurement=snapshot.meta.unit_of_measurement,
-                            device_class=snapshot.meta.device_class,
-                            kind="simulation",
-                            run_id=run_id,
-                        ),
-                    )
+            config["entity_id"] = created_entity
+            config["state_count"] = len(snapshot.states)
+            created.append(created_entity)
+            active_ids.append(created_entity)
+            state_counts.append(len(snapshot.states))
     except Exception:
         for entity_id in created:
             from .clone import remove_registry_entry  # noqa: PLC0415
@@ -363,10 +474,116 @@ async def async_start(
             await async_purge_entity(hass, entity_id)
         raise
 
+    run = replace(
+        run,
+        entity_ids=tuple(active_ids),
+        state_counts=tuple(state_counts),
+        ground_truth=_ground_truth(scenario, configs),
+        entity_configs=tuple(configs),
+    )
     _runs(hass)[run_id] = run
     await hass.async_add_executor_job(save_run, hass, run.as_dict())
     await _journal(hass, run, action="simulate", reason="start")
     return run
+
+
+async def async_set_entity_enabled(
+    hass: Any,
+    run: SimulationRun,
+    entity_id: str,
+    enabled: bool,
+) -> dict[str, Any]:
+    """Enable/disable one simulated entity inside an active run."""
+    from .clone import remove_registry_entry  # noqa: PLC0415
+
+    configs = [dict(config) for config in run.entity_configs]
+    index = next(
+        (
+            position
+            for position, config in enumerate(configs)
+            if entity_id in (config.get("entity_id"), config.get("source_entity_id"))
+        ),
+        None,
+    )
+    if index is None:
+        raise KeyError(f"unknown simulation entity {entity_id!r}")
+    config = configs[index]
+    if bool(config.get("enabled", True)) == enabled:
+        return {
+            "run_id": run.run_id,
+            "entity_id": config["entity_id"],
+            "enabled": enabled,
+            "changed": False,
+        }
+
+    active_ids = list(run.entity_ids)
+    state_counts = list(run.state_counts)
+    resolved_id = config["entity_id"]
+
+    if not enabled:
+        await async_remove_runtime_entity(hass, resolved_id)
+        removed_registry = remove_registry_entry(hass, resolved_id)
+        states, statistics_rows = await async_purge_entity(hass, resolved_id)
+        try:
+            hass.states.async_remove(resolved_id)
+        except Exception:  # pragma: no cover - HA runtime only
+            pass
+        if resolved_id in active_ids:
+            position = active_ids.index(resolved_id)
+            active_ids.pop(position)
+            if position < len(state_counts):
+                state_counts.pop(position)
+        config["enabled"] = False
+        response = {
+            "run_id": run.run_id,
+            "entity_id": resolved_id,
+            "enabled": False,
+            "changed": True,
+            "removed_registry": removed_registry,
+            "removed_states": states,
+            "removed_statistics": statistics_rows,
+        }
+    else:
+        records = _records_for_config(run, config)
+        snapshot = Snapshot(
+            meta=SnapshotMeta(
+                entity_id=resolved_id,
+                unique_id=config["unique_id"],
+                name=config.get("name"),
+                unit_of_measurement=config.get("unit"),
+                device_class=config.get("device_class"),
+            ),
+            window=_run_window(run),
+            states=records,
+            restore_state=records[-1] if records else None,
+        )
+        resolved_id = await _materialize_entity(
+            hass, snapshot, config, run.run_id, write_state=True
+        )
+        config["entity_id"] = resolved_id
+        config["enabled"] = True
+        config["state_count"] = len(records)
+        active_ids.append(resolved_id)
+        state_counts.append(len(records))
+        response = {
+            "run_id": run.run_id,
+            "entity_id": resolved_id,
+            "enabled": True,
+            "changed": True,
+            "recorder_written": True,
+            "state_count": len(records),
+        }
+
+    updated = replace(
+        run,
+        entity_ids=tuple(active_ids),
+        state_counts=tuple(state_counts),
+        entity_configs=tuple(configs),
+    )
+    _runs(hass)[run.run_id] = updated
+    await hass.async_add_executor_job(save_run, hass, updated.as_dict())
+    await _journal(hass, updated, action="simulate", reason="toggle")
+    return response
 
 
 async def async_stop(hass: Any, run_id: str) -> dict[str, Any]:
@@ -433,7 +650,12 @@ async def async_compare(
         async_load_entity,
     )
 
-    truth = GroundTruth(events=tuple(_truth_event(event) for event in run.ground_truth))
+    active = set(run.entity_ids)
+    truth = GroundTruth(
+        events=tuple(
+            _truth_event(event) for event in run.ground_truth if event.get("entity_id") in active
+        )
+    )
     detected = []
     reader = SqliteRecorderReader(hass)
     for entity_id in run.entity_ids:

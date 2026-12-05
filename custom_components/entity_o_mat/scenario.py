@@ -54,6 +54,7 @@ class ScenarioEntity:
     device_class: str | None
     unit: str | None
     signal: dict[str, Any] = field(default_factory=dict)
+    enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +228,7 @@ def parse_scenario(document: str | dict[str, Any]) -> Scenario:
                 device_class=item.get("device_class"),
                 unit=item.get("unit"),
                 signal=dict(item.get("signal") or {}),
+                enabled=bool(item.get("enabled", True)),
             )
         )
 

@@ -1029,6 +1029,118 @@ async def run(args: argparse.Namespace) -> None:
             flush=True,
         )
 
+        print("multi-entity simulation with per-entity toggles", flush=True)
+        multi = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {
+                "action": "start",
+                "name": "multi_e2e",
+                "seed": 7,
+                "dry_run": False,
+                "confirm_write": True,
+                "entities": [
+                    {
+                        "id": "sensor.multi_power",
+                        "type": "sensor",
+                        "device_class": "power",
+                        "unit": "W",
+                        "enabled": True,
+                        "behavior": "spike",
+                        "signal": {"resolution": "30s", "base": 120, "noise_sigma": 2},
+                    },
+                    {
+                        "id": "binary_sensor.multi_door",
+                        "type": "binary_sensor",
+                        "enabled": True,
+                        "signal": {"resolution": "15s", "on_probability": 0.5},
+                    },
+                    {
+                        "id": "sensor.multi_off",
+                        "type": "sensor",
+                        "device_class": "power",
+                        "unit": "W",
+                        "enabled": False,
+                        "signal": {"resolution": "30s", "base": 90},
+                    },
+                ],
+            },
+            response=True,
+        )
+        if not multi.get("recorder_written"):
+            raise E2EFailure(f"multi simulation did not start: {multi}")
+        if len(multi["entity_configs"]) != 3 or len(multi["entity_ids"]) != 2:
+            raise E2EFailure(f"enabled/disabled split is wrong: {multi}")
+        configs = {config["source_entity_id"]: config for config in multi["entity_configs"]}
+        off_id = configs["sensor.multi_off"]["entity_id"]
+        if off_id in multi["entity_ids"]:
+            raise E2EFailure("disabled entity was materialized")
+
+        enabled = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {
+                "action": "toggle_entity",
+                "run_id": multi["run_id"],
+                "entity_id": off_id,
+                "enabled": True,
+            },
+            response=True,
+        )
+        if not enabled.get("recorder_written"):
+            raise E2EFailure(f"toggle on wrote nothing: {enabled}")
+        on_snapshot = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {"entity_id": off_id, "start": multi["window_start"], "end": multi["window_end"]},
+            response=True,
+        )
+        if on_snapshot["counts"]["states"] == 0:
+            raise E2EFailure(f"toggled-on entity has no history: {on_snapshot['counts']}")
+
+        disabled = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {
+                "action": "toggle_entity",
+                "run_id": multi["run_id"],
+                "entity_id": off_id,
+                "enabled": False,
+            },
+            response=True,
+        )
+        if disabled.get("removed_states", 0) == 0:
+            raise E2EFailure(f"toggle off removed nothing: {disabled}")
+        off_snapshot = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {"entity_id": off_id, "start": multi["window_start"], "end": multi["window_end"]},
+            response=True,
+        )
+        if off_snapshot["counts"]["states"] != 0:
+            raise E2EFailure(f"toggled-off entity still has history: {off_snapshot['counts']}")
+
+        compared_multi = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {"action": "compare", "run_id": multi["run_id"]},
+            response=True,
+        )
+        if compared_multi.get("hit_rate") != 1.0:
+            raise E2EFailure(f"multi ground truth mismatch: {compared_multi}")
+        stopped_multi = await harness.call(
+            "entity_o_mat",
+            "simulate",
+            {"action": "stop", "run_id": multi["run_id"]},
+            response=True,
+        )
+        if stopped_multi.get("removed_states", 0) == 0:
+            raise E2EFailure(f"multi stop removed nothing: {stopped_multi}")
+        print(
+            "  3 configured, 2 enabled, toggle on/off ok, hit_rate=1.0",
+            flush=True,
+        )
+
         print("\nE2E PASS")
 
 

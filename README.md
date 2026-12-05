@@ -70,9 +70,19 @@ Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
 - `entity_o_mat.undo` — letzte Mutation anhand des Receipts exakt rückgängig machen,
   inklusive Summen-Rückrechnung.
 
-Dazu ein Sidebar-Panel (`Entity-O-Mat`) mit SVG-Zeitstrahl, Maus-Zeitraumauswahl,
-Live-Overlay, Diff-Tabelle, Simulationssteuerung und Direktaktionen (Spikes,
-Skalieren, Downsample, Splice, Sandbox-Commit, Operations). WebSocket-Kommandos:
+Dazu ein Sidebar-Panel (`Entity-O-Mat`) mit **je einem Tab pro Werkzeug**
+(Snapshot, Restore, Splice, Sanitize, Clone, Analyze, Simulation, Operations),
+SVG-Zeitstrahl, Maus-Zeitraumauswahl, Live-Overlay und Diff-Tabelle.
+
+Die **Simulation** konfiguriert mehrere Entitäten gleichzeitig: pro Zeile
+Entitäts-ID, Typ, Verhalten (`spike`/`reset`/`dropout`/`flapping`), Einheit,
+Device-Class, Basiswert, Amplitude und Auflösung. Jede Zeile lässt sich über
+die Checkbox **an/aus** schalten – vor dem Start und während eines Laufs
+(`simulate` action `toggle_entity`). Deaktivieren entfernt Live-Entität,
+Registry-Eintrag und Historie; Aktivieren erzeugt sie deterministisch neu.
+Voreinstellungen liefert `simulate` action `presets`.
+
+WebSocket-Kommandos:
 `entity_o_mat/list_snapshots`, `entity_o_mat/preview`,
 `entity_o_mat/timeline` (Snapshot oder Live-Entität), `entity_o_mat/subscribe_progress`.
 
@@ -85,7 +95,7 @@ Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 3. Integration „HA Entity-O-Mat" herunterladen und Home Assistant neu starten
 4. Einstellungen → Geräte & Dienste → Integration hinzufügen → „Entity-O-Mat"
 
-Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.0.3**.
+Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.0.4**.
 
 ## Struktur
 

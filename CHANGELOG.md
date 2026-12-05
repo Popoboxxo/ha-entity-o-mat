@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.0.4] — 2026-12-05
+
+### Added
+
+- **Tabbed panel** — each toolbox now has its own tab: Snapshot, Restore,
+  Splice, Sanitize, Clone, Analyze, Simulation and Operations. The SVG
+  timeline, range selection, live overlay and output stay shared.
+- **Multi-entity simulations** — `simulate start` accepts an `entities` list
+  with one config per simulated entity: id, type, unit, device class, enabled,
+  behavior (`spike`, `reset`, `dropout`, `flapping`) and signal parameters
+  (base, amplitude, resolution, ...).
+- **Per-entity on/off** — `simulate` action `toggle_entity` enables or disables
+  one entity of a running simulation. Disabling removes its live entity,
+  registry entry and rows; enabling regenerates it deterministically from the
+  stored config and seed.
+- **`simulate` action `presets`** — exposes the built-in presets as editable
+  entity configurations for the panel.
+- Simulation runs persist their `entity_configs`, so the panel can show and
+  toggle every entity individually after a restart.
+
+### Changed
+
+- `SimulationRun` stores per-entity configs and only counts enabled entities
+  in `entity_ids`/`state_counts`.
+- Ground-truth comparison ignores entities that are currently disabled.
+
 ## [0.0.3] — 2026-12-05
 
 ### Added
