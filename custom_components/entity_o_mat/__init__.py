@@ -19,6 +19,13 @@ from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
 
+try:  # pragma: no cover - Hassfest needs a module-level CONFIG_SCHEMA
+    from homeassistant.helpers import config_validation as cv
+
+    CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+except Exception:  # pragma: no cover - HA-free unit tests
+    CONFIG_SCHEMA = vol.Schema({}, extra=vol.ALLOW_EXTRA)
+
 # Runtime entity platforms for clones and simulations.
 PLATFORMS: list[str] = ["sensor", "binary_sensor"]
 

@@ -1,7 +1,7 @@
 {
   "domain": "entity_o_mat",
   "name": "HA Entity-O-Mat",
-  "after_dependencies": ["recorder", "frontend", "panel_custom"],
+  "after_dependencies": ["recorder", "frontend", "panel_custom", "energy"],
   "codeowners": ["@Popoboxxo"],
   "config_flow": true,
   "dependencies": ["http", "websocket_api"],
