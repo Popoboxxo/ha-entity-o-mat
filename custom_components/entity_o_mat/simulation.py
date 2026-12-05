@@ -13,6 +13,7 @@ again.  Ground truth is kept per run so the anomaly scanner can be scored.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -22,8 +23,14 @@ from typing import Any
 from .analysis import events_as_dicts, scan_states
 from .const import DOMAIN
 from .engine import JournalEntry
+from .maintenance import async_purge_entity
 from .recorder_adapter import recorder_executor
-from .recorder_writer import apply_snapshot, delete_entity_data
+from .recorder_writer import apply_snapshot
+from .runtime import RuntimeEntitySpec, delete_run, load_runs, save_run
+from .runtime_manager import (
+    async_add_runtime_entity,
+    async_remove_runtime_entity,
+)
 from .scenario import GroundTruth, Scenario, parse_scenario
 from .snapshot import Snapshot, SnapshotMeta, to_iso_z
 from .storage import FileJournal
@@ -43,6 +50,21 @@ class SimulationRun:
     ground_truth: tuple[dict[str, Any], ...]
     window_start: str = ""
     window_end: str = ""
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> SimulationRun:
+        return cls(
+            run_id=payload["run_id"],
+            scenario=payload["scenario"],
+            seed=int(payload.get("seed", 0)),
+            started_at=payload.get("started_at", ""),
+            dry_run=bool(payload.get("dry_run", False)),
+            entity_ids=tuple(payload.get("entity_ids", ())),
+            state_counts=tuple(payload.get("state_counts", ())),
+            ground_truth=tuple(payload.get("ground_truth", ())),
+            window_start=payload.get("window_start", ""),
+            window_end=payload.get("window_end", ""),
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -249,7 +271,16 @@ def _runs(hass: Any) -> dict[str, SimulationRun]:
     return hass.data.setdefault(DOMAIN, {}).setdefault(SIMULATIONS_KEY, {})
 
 
+def _ensure_loaded(hass: Any) -> None:
+    runs = _runs(hass)
+    for payload in load_runs(hass):
+        run_id = payload.get("run_id")
+        if run_id and run_id not in runs:
+            runs[run_id] = SimulationRun.from_dict(payload)
+
+
 def list_runs(hass: Any) -> list[SimulationRun]:
+    _ensure_loaded(hass)
     return sorted(_runs(hass).values(), key=lambda run: run.started_at)
 
 
@@ -258,7 +289,7 @@ async def async_start(
     scenario: Scenario,
     *,
     dry_run: bool = True,
-    write_state: bool = False,
+    write_state: bool = True,
 ) -> SimulationRun:
     """Create (or plan) a simulation run."""
     run_id = uuid.uuid4().hex[:8]
@@ -299,27 +330,40 @@ async def async_start(
                 apply_snapshot, hass, snapshot, created_entity, write_state
             )
             if write_state and snapshot.restore_state is not None:
-                hass.states.async_set(
-                    created_entity,
-                    snapshot.restore_state.state,
-                    dict(snapshot.restore_state.attributes),
-                    force_update=True,
-                )
+                domain = created_entity.partition(".")[0]
+                if domain in ("sensor", "binary_sensor"):
+                    await async_add_runtime_entity(
+                        hass,
+                        RuntimeEntitySpec(
+                            entity_id=created_entity,
+                            unique_id=unique_id,
+                            name=snapshot.meta.name or created_entity,
+                            state=snapshot.restore_state.state,
+                            platform=domain,
+                            attributes=dict(snapshot.restore_state.attributes),
+                            unit_of_measurement=snapshot.meta.unit_of_measurement,
+                            device_class=snapshot.meta.device_class,
+                            kind="simulation",
+                            run_id=run_id,
+                        ),
+                    )
     except Exception:
         for entity_id in created:
             from .clone import remove_registry_entry  # noqa: PLC0415
 
             remove_registry_entry(hass, entity_id)
-            await recorder_executor(hass)(delete_entity_data, hass, entity_id)
+            await async_purge_entity(hass, entity_id)
         raise
 
     _runs(hass)[run_id] = run
+    await hass.async_add_executor_job(save_run, hass, run.as_dict())
     await _journal(hass, run, action="simulate", reason="start")
     return run
 
 
 async def async_stop(hass: Any, run_id: str) -> dict[str, Any]:
     """Remove registry entries, recorder rows and live states of a run."""
+    _ensure_loaded(hass)
     runs = _runs(hass)
     run = runs.get(run_id)
     if run is None:
@@ -327,8 +371,24 @@ async def async_stop(hass: Any, run_id: str) -> dict[str, Any]:
 
     from .clone import remove_registry_entry  # noqa: PLC0415
 
-    # Let the recorder commit any state-machine writes from the start before
-    # deleting rows out from under its queue.
+    removed_states = removed_statistics = 0
+    removed_registry = 0
+    for entity_id in run.entity_ids:
+        await async_remove_runtime_entity(hass, entity_id)
+    for entity_id in run.entity_ids:
+        if remove_registry_entry(hass, entity_id):
+            removed_registry += 1
+
+    # Let the entity-removal tasks and their state_changed events run before
+    # the recorder is drained and the rows are deleted.
+    try:
+        await hass.async_block_till_done()
+    except Exception:  # pragma: no cover - HA runtime only
+        pass
+    await asyncio.sleep(1.5)
+
+    # Let the recorder commit the entity-removal state changes before the rows
+    # and metadata are deleted.
     try:
         from homeassistant.components.recorder import get_instance  # noqa: PLC0415
 
@@ -336,12 +396,8 @@ async def async_stop(hass: Any, run_id: str) -> dict[str, Any]:
     except Exception:  # pragma: no cover - recorder may be absent in tests
         pass
 
-    removed_states = removed_statistics = 0
-    removed_registry = 0
     for entity_id in run.entity_ids:
-        if remove_registry_entry(hass, entity_id):
-            removed_registry += 1
-        states, statistics_rows = await recorder_executor(hass)(delete_entity_data, hass, entity_id)
+        states, statistics_rows = await async_purge_entity(hass, entity_id)
         removed_states += states
         removed_statistics += statistics_rows
         try:
@@ -350,6 +406,7 @@ async def async_stop(hass: Any, run_id: str) -> dict[str, Any]:
             pass
 
     del runs[run_id]
+    await hass.async_add_executor_job(delete_run, hass, run_id)
     await _journal(hass, run, action="simulate", reason="stop")
     return {
         "run_id": run_id,

@@ -416,8 +416,8 @@ simulate:
       selector:
         boolean:
     write_state:
-      name: Mirror state machine
-      description: Also create a live state (advanced; cleanup must wait for the recorder).
-      default: false
+      name: Live entity
+      description: Create a live entity object for every simulated entity.
+      default: true
       selector:
         boolean:

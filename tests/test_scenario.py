@@ -83,7 +83,7 @@ scenario: unsupported
 window: [2026-11-01T00:00:00Z, 2026-11-01T01:00:00Z]
 entities:
   - id: climate.living_room
-    type: climate
+    type: unsupported_widget
 """
     with pytest.raises(ValueError, match="unsupported type"):
         parse_scenario(document).build()

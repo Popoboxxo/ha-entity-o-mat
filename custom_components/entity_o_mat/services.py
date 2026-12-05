@@ -50,6 +50,7 @@ from .engine import (
     plan_snapshot,
     timeline_to_snapshot,
 )
+from .maintenance import async_purge_entity
 from .merge import splice_snapshots
 from .recorder_adapter import (
     SqliteRecorderReader,
@@ -64,6 +65,11 @@ from .recorder_writer import (
     apply_replace,
     apply_snapshot,
     undo_restore,
+)
+from .runtime import RuntimeEntitySpec
+from .runtime_manager import (
+    async_add_runtime_entity,
+    async_remove_runtime_entity,
 )
 from .sanitize import SanitizeOptions, sanitize_snapshot
 from .scenario import parse_scenario
@@ -294,37 +300,39 @@ async def async_handle_undo(hass: Any, call: Any) -> dict[str, Any]:
             + (f" for {receipt_id!r}" if receipt_id else " (run a restore first)")
         )
 
-    # Let the recorder commit a pending live state before rows/metadata vanish;
-    # otherwise its queue can insert into a deleted states_meta row.
-    try:
-        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
-
-        await get_instance(hass).async_block_till_done()
-    except Exception:  # pragma: no cover - recorder may be absent in tests
-        pass
-
-    outcome = await recorder_executor(hass)(undo_restore, hass, receipt)
-
-    # Registry and state machine live on the event loop, never in the DB worker.
-    removed_registry = False
-    if receipt.registry_created and receipt.registry_entity_id:
-        removed_registry = remove_registry_entry(hass, receipt.registry_entity_id)
-    if receipt.restored_state or removed_registry:
+    if receipt.registry_created:
+        # Clones own a live entity. Remove it, then let the recorder purge its
+        # own rows (raw DELETEs race the recorder's commit/identity map).
+        await async_remove_runtime_entity(hass, receipt.entity_id)
+        removed_registry = (
+            remove_registry_entry(hass, receipt.registry_entity_id)
+            if receipt.registry_entity_id
+            else False
+        )
+        purged_states, purged_statistics = await async_purge_entity(hass, receipt.entity_id)
+        outcome = UndoResult(
+            receipt_id=receipt.receipt_id,
+            deleted_states=max(purged_states, len(receipt.state_row_ids)),
+            deleted_attributes=len(receipt.attribute_row_ids),
+            deleted_statistics=max(purged_statistics, len(receipt.statistics_row_ids)),
+            removed_states_meta=True,
+            removed_statistics_meta=bool(receipt.statistics_row_ids),
+            removed_registry_entry=removed_registry,
+        )
+    else:
+        # Let the recorder commit a pending live state before rows disappear.
         try:
-            hass.states.async_remove(receipt.entity_id)
-        except Exception:  # pragma: no cover - HA runtime only
+            from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+
+            await get_instance(hass).async_block_till_done()
+        except Exception:  # pragma: no cover - recorder may be absent in tests
             pass
-    outcome = UndoResult(
-        receipt_id=outcome.receipt_id,
-        deleted_states=outcome.deleted_states,
-        deleted_attributes=outcome.deleted_attributes,
-        deleted_statistics=outcome.deleted_statistics,
-        removed_states_meta=outcome.removed_states_meta,
-        removed_statistics_meta=outcome.removed_statistics_meta,
-        restored_states=getattr(outcome, "restored_states", 0),
-        restored_statistics=getattr(outcome, "restored_statistics", 0),
-        removed_registry_entry=removed_registry,
-    )
+        outcome = await recorder_executor(hass)(undo_restore, hass, receipt)
+        if receipt.restored_state:
+            try:
+                hass.states.async_remove(receipt.entity_id)
+            except Exception:  # pragma: no cover - HA runtime only
+                pass
 
     # Row counts only: the metadata flags describe cleanup, not the undo's
     # substance, and used to be reported as "removed" on a repeated call.
@@ -633,10 +641,32 @@ async def async_handle_clone(hass: Any, call: Any) -> dict[str, Any]:
         remove_registry_entry(hass, created_entity_id)
         raise
 
+    platform = created_entity_id.partition(".")[0]
+    mirrored = False
+    if cloned.restore_state is not None and platform in ("sensor", "binary_sensor"):
+        await async_add_runtime_entity(
+            hass,
+            RuntimeEntitySpec(
+                entity_id=created_entity_id,
+                unique_id=identity.unique_id,
+                name=identity.name,
+                state=cloned.restore_state.state,
+                platform=platform,
+                attributes=dict(cloned.restore_state.attributes),
+                unit_of_measurement=cloned.meta.unit_of_measurement,
+                device_class=cloned.meta.device_class,
+                kind="clone",
+            ),
+        )
+        mirrored = True
+    elif cloned.restore_state is not None:
+        mirrored = _mirror_state(hass, cloned, created_entity_id)
+
     receipt = replace(
         receipt,
         registry_entity_id=created_entity_id,
         registry_created=True,
+        restored_state=mirrored,
     )
     extra["identity"] = CloneIdentity(
         entity_id=created_entity_id,

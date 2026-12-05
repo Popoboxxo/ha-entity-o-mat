@@ -98,3 +98,25 @@ def test_splice_keeps_target_identity() -> None:
     target = _snapshot("sensor.target", [], [])
     result = splice_snapshots(source, target)
     assert result.snapshot.entity_id == "sensor.target"
+
+
+def test_additive_mean_is_weighted() -> None:
+    source = Snapshot(
+        meta=SnapshotMeta(entity_id="sensor.source"),
+        window=WINDOW,
+        statistics=(
+            StatisticsRecord("2026-11-01T00:00:00Z", mean=20.0, sum=20.0, mean_weight=3.0),
+        ),
+    )
+    target = Snapshot(
+        meta=SnapshotMeta(entity_id="sensor.target"),
+        window=WINDOW,
+        statistics=(
+            StatisticsRecord("2026-11-01T00:00:00Z", mean=10.0, sum=10.0, mean_weight=1.0),
+        ),
+    )
+    result = splice_snapshots(source, target, strategy="additive")
+    row = result.snapshot.statistics[0]
+    assert row.mean == 17.5
+    assert row.mean_weight == 4.0
+    assert row.sum == 30.0

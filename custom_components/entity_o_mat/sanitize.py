@@ -206,6 +206,7 @@ def sanitize_snapshot(snapshot: Snapshot, options: SanitizeOptions) -> SanitizeR
                 max=None if row.max is None else row.max * factor,
                 state=None if row.state is None else row.state * factor,
                 sum=None if row.sum is None else row.sum * factor,
+                mean_weight=row.mean_weight,
             )
             for row in statistics_rows
         ]

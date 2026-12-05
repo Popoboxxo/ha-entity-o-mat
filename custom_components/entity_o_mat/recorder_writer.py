@@ -271,6 +271,7 @@ def _insert_snapshot_rows(
                 max=statistic.max,
                 state=statistic.state,
                 sum=statistic.sum,
+                mean_weight=statistic.mean_weight,
             )
             session.add(row)
             session.flush()
@@ -674,6 +675,7 @@ def _reinsert_statistics(
                 max=row.get("max"),
                 state=row.get("state"),
                 sum=row.get("sum"),
+                mean_weight=row.get("mean_weight"),
             )
         )
         session.flush()
@@ -743,3 +745,47 @@ def delete_entity_data(hass: Any, entity_id: str) -> tuple[int, int]:
             session.execute(delete(StatisticsMeta).where(StatisticsMeta.id == statistics_meta_id))
 
     return deleted_states, deleted_statistics
+
+
+def count_entity_rows(hass: Any, entity_id: str) -> tuple[int, int]:
+    """Count state/statistics rows of an entity (before a recorder purge)."""
+    from sqlalchemy import func, select  # noqa: PLC0415
+
+    States, _, StatesMeta, Statistics, StatisticsMeta = _models()
+    with _session(hass) as session:
+        states_meta_id = session.execute(
+            select(StatesMeta.metadata_id).where(StatesMeta.entity_id == entity_id)
+        ).scalar_one_or_none()
+        states = 0
+        if states_meta_id is not None:
+            states = session.execute(
+                select(func.count()).select_from(States).where(States.metadata_id == states_meta_id)
+            ).scalar_one()
+        statistics_meta_id = session.execute(
+            select(StatisticsMeta.id).where(StatisticsMeta.statistic_id == entity_id)
+        ).scalar_one_or_none()
+        statistics_rows = 0
+        if statistics_meta_id is not None:
+            statistics_rows = session.execute(
+                select(func.count())
+                .select_from(Statistics)
+                .where(Statistics.metadata_id == statistics_meta_id)
+            ).scalar_one()
+    return int(states), int(statistics_rows)
+
+
+def delete_statistics_data(hass: Any, statistic_id: str) -> int:
+    """Delete statistics rows/meta for one statistic (state rows are purged)."""
+    from sqlalchemy import delete, select  # noqa: PLC0415
+
+    _, _, _, Statistics, StatisticsMeta = _models()
+    with _WRITE_LOCK, _session(hass) as session:
+        meta_id = session.execute(
+            select(StatisticsMeta.id).where(StatisticsMeta.statistic_id == statistic_id)
+        ).scalar_one_or_none()
+        if meta_id is None:
+            return 0
+        result = session.execute(delete(Statistics).where(Statistics.metadata_id == meta_id))
+        deleted = result.rowcount or 0
+        session.execute(delete(StatisticsMeta).where(StatisticsMeta.id == meta_id))
+        return deleted

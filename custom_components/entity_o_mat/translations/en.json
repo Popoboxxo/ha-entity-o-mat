@@ -311,7 +311,7 @@
         },
         "write_state": {
           "name": "Mirror state machine",
-          "description": "Set the live state too."
+          "description": "Create a live entity object for every simulated entity."
         }
       }
     }

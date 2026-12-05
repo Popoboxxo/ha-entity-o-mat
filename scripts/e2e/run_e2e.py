@@ -549,6 +549,11 @@ async def run(args: argparse.Namespace) -> None:
         )
         if preview.get("state_count", 0) == 0:
             raise E2EFailure(f"WS analyze preview empty: {preview}")
+        timeline = await harness.ws_call(
+            "entity_o_mat/timeline", snapshot_id=snapshot_id, max_points=200
+        )
+        if not timeline.get("points") or timeline.get("total_states", 0) == 0:
+            raise E2EFailure(f"WS timeline empty: {timeline}")
         asset = await harness.asset_status("/entity_o_mat_static/eom-panel.js")
         if asset != 200:
             raise E2EFailure(f"panel asset not served: HTTP {asset}")

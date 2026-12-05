@@ -72,13 +72,23 @@ def _add_statistics(left: StatisticsRecord, right: StatisticsRecord) -> Statisti
             return a
         return a + b
 
+    left_weight = left.mean_weight if left.mean_weight is not None else 1.0
+    right_weight = right.mean_weight if right.mean_weight is not None else 1.0
+    if left.mean is not None and right.mean is not None:
+        total_weight = left_weight + right_weight
+        mean = (left.mean * left_weight + right.mean * right_weight) / total_weight
+        mean_weight = total_weight
+    else:
+        mean = left.mean if left.mean is not None else right.mean
+        mean_weight = left.mean_weight if left.mean is not None else right.mean_weight
     return StatisticsRecord(
         ts=left.ts,
-        mean=left.mean,
+        mean=mean,
         min=_min_optional(left.min, right.min),
         max=_max_optional(left.max, right.max),
         state=add(left.state, right.state),
         sum=add(left.sum, right.sum),
+        mean_weight=mean_weight,
     )
 
 

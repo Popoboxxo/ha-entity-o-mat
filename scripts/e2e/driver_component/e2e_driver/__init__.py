@@ -54,11 +54,8 @@ async def async_setup(hass: Any, config: dict) -> bool:
         ]
         async_import_statistics(hass, metadata, rows)
 
-    def _clear_entity_sync(entity_id: str) -> None:
-        """Remove every recorder row of an entity (test cleanup only)."""
+    def _delete_stats_sync(entity_id: str) -> None:
         from homeassistant.components.recorder.db_schema import (  # noqa: PLC0415
-            States,
-            StatesMeta,
             Statistics,
             StatisticsMeta,
         )
@@ -66,24 +63,12 @@ async def async_setup(hass: Any, config: dict) -> bool:
         from sqlalchemy import delete, select  # noqa: PLC0415
 
         with session_scope(hass=hass) as session:
-            states_meta = session.execute(
-                select(StatesMeta).where(StatesMeta.entity_id == entity_id)
+            meta_id = session.execute(
+                select(StatisticsMeta.id).where(StatisticsMeta.statistic_id == entity_id)
             ).scalar_one_or_none()
-            if states_meta is not None:
-                session.execute(delete(States).where(States.metadata_id == states_meta.metadata_id))
-                session.execute(
-                    delete(StatesMeta).where(StatesMeta.metadata_id == states_meta.metadata_id)
-                )
-            statistics_meta = session.execute(
-                select(StatisticsMeta).where(StatisticsMeta.statistic_id == entity_id)
-            ).scalar_one_or_none()
-            if statistics_meta is not None:
-                session.execute(
-                    delete(Statistics).where(Statistics.metadata_id == statistics_meta.id)
-                )
-                session.execute(
-                    delete(StatisticsMeta).where(StatisticsMeta.id == statistics_meta.id)
-                )
+            if meta_id is not None:
+                session.execute(delete(Statistics).where(Statistics.metadata_id == meta_id))
+                session.execute(delete(StatisticsMeta).where(StatisticsMeta.id == meta_id))
 
     async def clear_entity(call: Any) -> None:
         from homeassistant.components.recorder import get_instance  # noqa: PLC0415
@@ -98,7 +83,13 @@ async def async_setup(hass: Any, config: dict) -> bool:
         except Exception:  # pragma: no cover - defensive
             pass
         await get_instance(hass).async_block_till_done()
-        await get_instance(hass).async_add_executor_job(_clear_entity_sync, entity_id)
+        await hass.services.async_call(
+            "recorder",
+            "purge_entities",
+            {"entity_id": [entity_id], "keep_days": 0},
+            blocking=True,
+        )
+        await get_instance(hass).async_add_executor_job(_delete_stats_sync, entity_id)
 
     hass.services.async_register(DOMAIN, "import_statistics", import_statistics)
     hass.services.async_register(DOMAIN, "clear_entity", clear_entity)

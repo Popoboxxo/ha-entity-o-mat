@@ -32,7 +32,10 @@ Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
 | `clone.py` | Registry-Identität für Sandbox-Klone |
 | `simulation.py` | Szenario-Laufzeit: Start/Stop/Compare, `sim_*`-Namespace |
 | `ws_api.py` | `list_snapshots`, `preview`, `subscribe_progress` |
-| `panel.py` + `frontend/` | Sidebar-Panel (Vanilla Web Component) |
+| `panel.py` + `frontend/` | Sidebar-Panel mit SVG-Zeitstrahl und Diff-Tabelle |
+| `runtime.py` / `runtime_manager.py` | Live-Specs für Klone/Simulationen (persistiert) |
+| `entity.py` / `sensor.py` / `binary_sensor.py` | Entity-Plattform, die Klone und Simulationen als echte HA-Entitäten bedient |
+| `maintenance.py` | Recorder-koordinierter Purge für Clone-Undo und Sim-Stop |
 
 **Services**
 
@@ -64,7 +67,7 @@ Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 3. Integration „HA Entity-O-Mat" herunterladen und Home Assistant neu starten
 4. Einstellungen → Geräte & Dienste → Integration hinzufügen → „Entity-O-Mat"
 
-Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.2.0**.
+Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.3.0**.
 
 ## Struktur
 

@@ -112,6 +112,7 @@ def statistics_record_from_row(row: Mapping[str, Any]) -> StatisticsRecord:
         max=_float("max"),
         state=_float("state"),
         sum=_float("sum"),
+        mean_weight=_float("mean_weight"),
     )
 
 

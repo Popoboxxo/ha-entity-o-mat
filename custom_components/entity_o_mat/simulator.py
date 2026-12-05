@@ -252,3 +252,173 @@ def generate_energy_counter(
         )
         previous = moment
     return tuple(records)
+
+
+def _common_attributes(spec_attributes: dict[str, object] | None = None) -> dict[str, object]:
+    attributes: dict[str, object] = {"entity_o_mat_simulated": True}
+    if spec_attributes:
+        attributes.update(spec_attributes)
+    return attributes
+
+
+def generate_switch(
+    entity_id: str,
+    window: Window,
+    *,
+    seed: int = 0,
+    interval_s: int = DEFAULT_INTERVAL_S,
+    domain: str = "light",
+    on_probability: float = 0.5,
+    min_dwell_s: int = 300,
+    max_dwell_s: int = 1800,
+) -> tuple[StateRecord, ...]:
+    """on/off timeline for switch/light/fan with dwell bounds."""
+    rng = random.Random(seed)
+    records: list[StateRecord] = []
+    state = "off"
+    remaining = 0
+    for moment in _timestamps(window, interval_s):
+        if remaining <= 0:
+            state = "on" if rng.random() < on_probability else "off"
+            remaining = rng.randint(min_dwell_s, max_dwell_s)
+        attributes = _common_attributes(
+            {
+                "domain": domain,
+                "brightness": rng.randint(1, 255) if state == "on" and domain == "light" else None,
+            }
+        )
+        records.append(StateRecord(ts=to_iso_z(moment), state=state, attributes=attributes))
+        remaining -= interval_s
+    return tuple(records)
+
+
+def generate_climate(
+    entity_id: str,
+    window: Window,
+    *,
+    seed: int = 0,
+    interval_s: int = DEFAULT_INTERVAL_S,
+    base: float = 21.0,
+    target: float = 22.0,
+    noise_sigma: float = 0.2,
+    precision: int = 1,
+) -> tuple[StateRecord, ...]:
+    """hvac_mode state with current_temperature/temperature attributes."""
+    rng = random.Random(seed)
+    records: list[StateRecord] = []
+    for moment in _timestamps(window, interval_s):
+        current = base + rng.gauss(0.0, noise_sigma)
+        mode = "heat" if current < target - 0.2 else "off" if current > target + 0.2 else "heat"
+        records.append(
+            StateRecord(
+                ts=to_iso_z(moment),
+                state=mode,
+                attributes=_common_attributes(
+                    {
+                        "current_temperature": round(current, precision),
+                        "temperature": target,
+                        "hvac_modes": ["off", "heat"],
+                    }
+                ),
+            )
+        )
+    return tuple(records)
+
+
+def generate_cover(
+    entity_id: str,
+    window: Window,
+    *,
+    seed: int = 0,
+    interval_s: int = DEFAULT_INTERVAL_S,
+    travel_s: int = 1800,
+) -> tuple[StateRecord, ...]:
+    """open/closed cover timeline with a moving current_position."""
+    rng = random.Random(seed)
+    records: list[StateRecord] = []
+    position = 0
+    direction = 1
+    for moment in _timestamps(window, interval_s):
+        step = max(1, int(100 * interval_s / max(travel_s, 1)))
+        position += direction * step
+        if position >= 100:
+            position = 100
+            direction = -1
+        elif position <= 0:
+            position = 0
+            direction = 1
+        state = "open" if position > 0 else "closed"
+        records.append(
+            StateRecord(
+                ts=to_iso_z(moment),
+                state=state,
+                attributes=_common_attributes(
+                    {"current_position": position, "friendly_name": entity_id}
+                ),
+            )
+        )
+        # consume the RNG so different seeds still diverge in timing attributes
+        rng.random()
+    return tuple(records)
+
+
+def generate_counter(
+    entity_id: str,
+    window: Window,
+    *,
+    seed: int = 0,
+    interval_s: int = DEFAULT_INTERVAL_S,
+    step_min: int = 1,
+    step_max: int = 3,
+    reset_at: Sequence[str] = (),
+) -> tuple[StateRecord, ...]:
+    """Incrementing integer counter that resets on demand."""
+    rng = random.Random(seed)
+    resets = [_parse_ts(item) for item in reset_at]
+    value = 0
+    previous: datetime | None = None
+    records: list[StateRecord] = []
+    for moment in _timestamps(window, interval_s):
+        if previous is not None:
+            value += rng.randint(step_min, step_max)
+            if any(previous < reset <= moment for reset in resets):
+                value = 0
+        records.append(
+            StateRecord(
+                ts=to_iso_z(moment),
+                state=str(value),
+                attributes=_common_attributes({"counter": True}),
+            )
+        )
+        previous = moment
+    return tuple(records)
+
+
+def generate_tracker(
+    entity_id: str,
+    window: Window,
+    *,
+    seed: int = 0,
+    interval_s: int = DEFAULT_INTERVAL_S,
+    home_probability: float = 0.6,
+    min_dwell_s: int = 1800,
+    max_dwell_s: int = 7200,
+) -> tuple[StateRecord, ...]:
+    """home/not_home tracker timeline with dwell bounds."""
+    rng = random.Random(seed)
+    records: list[StateRecord] = []
+    state = "home"
+    remaining = 0
+    for moment in _timestamps(window, interval_s):
+        if remaining <= 0:
+            state = "home" if rng.random() < home_probability else "not_home"
+            remaining = rng.randint(min_dwell_s, max_dwell_s)
+        records.append(
+            StateRecord(
+                ts=to_iso_z(moment),
+                state=state,
+                attributes=_common_attributes({"source_type": "gps"}),
+            )
+        )
+        remaining -= interval_s
+    return tuple(records)

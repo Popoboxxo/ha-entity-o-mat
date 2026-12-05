@@ -116,10 +116,11 @@ class StatisticsRecord:
     max: float | None = None
     state: float | None = None
     sum: float | None = None
+    mean_weight: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ts", to_iso_z(self.ts))
-        for name in ("mean", "min", "max", "state", "sum"):
+        for name in ("mean", "min", "max", "state", "sum", "mean_weight"):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, float(value))
@@ -131,6 +132,7 @@ class StatisticsRecord:
             "max": self.max,
             "state": self.state,
             "sum": self.sum,
+            "mean_weight": self.mean_weight,
         }
 
 
@@ -348,6 +350,7 @@ def load_snapshot(payload: bytes, *, verify: bool = True) -> Snapshot:
             max=row.get("max"),
             state=row.get("state"),
             sum=row.get("sum"),
+            mean_weight=row.get("mean_weight"),
         )
         for row in _jsonl(files[STATISTICS])
     )

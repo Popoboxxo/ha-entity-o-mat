@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import tarfile
 
 import pytest
 
@@ -82,7 +83,7 @@ def test_tampered_archive_is_rejected() -> None:
     # Flip a byte inside the compressed body; gzip/tar rarely survives, but
     # the checksum layer must reject it when it does.
     payload[len(payload) // 2] ^= 0xFF
-    with pytest.raises((ValueError, OSError, EOFError)):
+    with pytest.raises((ValueError, OSError, EOFError, tarfile.TarError)):
         load_snapshot(bytes(payload))
 
 

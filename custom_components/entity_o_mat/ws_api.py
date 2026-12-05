@@ -87,6 +87,59 @@ async def ws_preview(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): "entity_o_mat/timeline",
+        vol.Required("snapshot_id"): str,
+        vol.Optional("max_points", default=300): int,
+    }
+)
+@websocket_api.async_response
+async def ws_timeline(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+    from pathlib import Path  # noqa: PLC0415
+
+    from .snapshot import SnapshotStore  # noqa: PLC0415
+
+    store = SnapshotStore(Path(hass.config.path(DOMAIN, "snapshots")))
+    try:
+        snapshot = await hass.async_add_executor_job(store.load, msg["snapshot_id"])
+    except FileNotFoundError:
+        connection.send_error(msg["id"], "not_found", "unknown snapshot_id")
+        return
+
+    max_points = max(10, min(int(msg.get("max_points", 300)), 2000))
+    numeric = []
+    for record in snapshot.states:
+        if record.state in ("unavailable", "unknown"):
+            continue
+        try:
+            numeric.append((record.ts, float(record.state)))
+        except ValueError:
+            continue
+    stride = max(1, len(numeric) // max_points)
+    points = [{"ts": ts, "value": value} for ts, value in numeric[::stride]]
+    if numeric and points[-1]["ts"] != numeric[-1][0]:
+        points.append({"ts": numeric[-1][0], "value": numeric[-1][1]})
+
+    statistics = [
+        {"ts": row.ts, "mean": row.mean, "sum": row.sum, "state": row.state}
+        for row in snapshot.statistics
+    ]
+    connection.send_result(
+        msg["id"],
+        {
+            "snapshot_id": msg["snapshot_id"],
+            "entity_id": snapshot.entity_id,
+            "window": snapshot.window.as_dict(),
+            "total_states": len(snapshot.states),
+            "numeric_states": len(numeric),
+            "points": points,
+            "statistics": statistics,
+            "last_state": snapshot.states[-1].ts if snapshot.states else None,
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): "entity_o_mat/subscribe_progress",
     }
 )
@@ -101,5 +154,10 @@ def ws_subscribe_progress(hass: Any, connection: Any, msg: dict[str, Any]) -> No
 
 
 def async_register(hass: Any) -> None:
-    for handler in (ws_list_snapshots, ws_preview, ws_subscribe_progress):
+    for handler in (
+        ws_list_snapshots,
+        ws_preview,
+        ws_timeline,
+        ws_subscribe_progress,
+    ):
         websocket_api.async_register_command(hass, handler)

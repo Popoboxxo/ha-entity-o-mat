@@ -21,8 +21,13 @@ from .simulator import (
     SensorSpec,
     Spike,
     generate_binary_sensor,
+    generate_climate,
+    generate_counter,
+    generate_cover,
     generate_energy_counter,
     generate_sensor,
+    generate_switch,
+    generate_tracker,
 )
 from .snapshot import StateRecord, Window, to_iso_z
 
@@ -82,10 +87,70 @@ def _build_entity(entity: ScenarioEntity, window: Window, seed: int) -> tuple[St
             ),
         )
 
+    if entity.entity_type in ("switch", "light", "fan"):
+        return generate_switch(
+            entity.entity_id,
+            window,
+            seed=seed,
+            interval_s=parse_duration(signal.get("resolution", "60s")),
+            domain=entity.entity_type,
+            on_probability=float(signal.get("on_probability", 0.5)),
+            min_dwell_s=parse_duration(signal.get("min_dwell", "5min")),
+            max_dwell_s=parse_duration(signal.get("max_dwell", "30min")),
+        )
+    if entity.entity_type == "climate":
+        return generate_climate(
+            entity.entity_id,
+            window,
+            seed=seed,
+            interval_s=parse_duration(signal.get("resolution", "5min")),
+            base=float(signal.get("base", 21)),
+            target=float(signal.get("target", 22)),
+            noise_sigma=float(signal.get("noise_sigma", 0.2)),
+        )
+    if entity.entity_type == "cover":
+        return generate_cover(
+            entity.entity_id,
+            window,
+            seed=seed,
+            interval_s=parse_duration(signal.get("resolution", "5min")),
+            travel_s=parse_duration(signal.get("travel", "30min")),
+        )
+    if entity.entity_type in ("number", "input_number"):
+        return generate_sensor(
+            entity.entity_id,
+            window,
+            seed=seed,
+            interval_s=parse_duration(signal.get("resolution", "5min")),
+            spec=SensorSpec(
+                base=float(signal.get("base", 50)),
+                daily_amplitude=float(signal.get("daily_amplitude", 10)),
+                noise_sigma=float(signal.get("noise_sigma", 1)),
+                precision=int(signal.get("precision", 1)),
+                unit_of_measurement=entity.unit,
+                device_class=entity.device_class,
+            ),
+        )
+    if entity.entity_type == "counter":
+        return generate_counter(
+            entity.entity_id,
+            window,
+            seed=seed,
+            interval_s=parse_duration(signal.get("resolution", "5min")),
+            reset_at=tuple(to_iso_z(item) for item in signal.get("reset_at", [])),
+        )
+    if entity.entity_type in ("device_tracker", "person"):
+        return generate_tracker(
+            entity.entity_id,
+            window,
+            seed=seed,
+            interval_s=parse_duration(signal.get("resolution", "5min")),
+            home_probability=float(signal.get("home_probability", 0.6)),
+        )
+
     if entity.entity_type != "sensor":
         raise ValueError(
-            f"scenario entity {entity.entity_id!r}: unsupported type "
-            f"{entity.entity_type!r} (phase 2 supports sensor and binary_sensor)"
+            f"scenario entity {entity.entity_id!r}: unsupported type {entity.entity_type!r}"
         )
 
     interval_s = parse_duration(signal.get("resolution", "10s"))

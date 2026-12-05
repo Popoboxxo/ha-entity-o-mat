@@ -11,7 +11,7 @@ Recorder-Pfad gegen eine echte Home-Assistant-2026.11-Installation:
 - `entity_o_mat.splice`/`sanitize` eine Timeline ersetzen und per Undo zurückrollen,
 - `entity_o_mat.simulate` ein Szenario schreibt, der Scanner den Spike findet
   (`hit_rate=1.0`) und `stop` die Zeilen wieder entfernt,
-- WebSocket (`list_snapshots`, `preview`) und das Panel-Asset erreichbar sind.
+- WebSocket (`list_snapshots`, `preview`, `timeline`) und das Panel-Asset erreichbar sind.
 
 ## Aufsetzen
 

@@ -19,8 +19,8 @@ from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
 
-# No entity platforms yet — the first phase is a pure backend/service engine.
-PLATFORMS: list[str] = []
+# Runtime entity platforms for clones and simulations.
+PLATFORMS: list[str] = ["sensor", "binary_sensor"]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -53,11 +53,19 @@ def _register_panel(hass: HomeAssistant) -> None:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up a single Entity-O-Mat config entry."""
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {}
+    forward = getattr(hass, "config_entries", None)
+    if forward is not None and hasattr(forward, "async_forward_entry_setups"):
+        await forward.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    forward = getattr(hass, "config_entries", None)
+    if forward is not None and hasattr(forward, "async_unload_platforms"):
+        unloaded = await forward.async_unload_platforms(entry, PLATFORMS)
+        if not unloaded:
+            return False
     hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return True
 
