@@ -503,10 +503,11 @@ async def async_handle_splice(hass: Any, call: Any) -> dict[str, Any]:
             receipt = await recorder_executor(hass)(
                 apply_replace, hass, plan.expected, plan.entity_id, True
             )
-            receipt = replace(
-                receipt,
-                restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
-            )
+            if data.get("write_state", False):
+                receipt = replace(
+                    receipt,
+                    restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
+                )
         except RestoreConflictError as err:
             raise _validation_error(str(err)) from err
     return await _finish_mutation(hass, plan, receipt=receipt, extra=extra)
@@ -556,10 +557,11 @@ async def async_handle_sanitize(hass: Any, call: Any) -> dict[str, Any]:
         receipt = await recorder_executor(hass)(
             apply_replace, hass, plan.expected, plan.entity_id, True
         )
-        receipt = replace(
-            receipt,
-            restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
-        )
+        if data.get("write_state", False):
+            receipt = replace(
+                receipt,
+                restored_state=_mirror_state(hass, plan.expected, plan.entity_id),
+            )
     return await _finish_mutation(hass, plan, receipt=receipt, extra=extra)
 
 
@@ -635,7 +637,6 @@ async def async_handle_clone(hass: Any, call: Any) -> dict[str, Any]:
         receipt,
         registry_entity_id=created_entity_id,
         registry_created=True,
-        restored_state=_mirror_state(hass, cloned, created_entity_id),
     )
     extra["identity"] = CloneIdentity(
         entity_id=created_entity_id,
@@ -673,7 +674,7 @@ async def async_handle_simulate(hass: Any, call: Any) -> dict[str, Any]:
     scenario = _scenario_from_call(hass, data)
     dry_run = bool(data.get("dry_run", True))
     confirm_write = bool(data.get("confirm_write", False))
-    write_state = bool(data.get("write_state", True))
+    write_state = bool(data.get("write_state", False))
 
     if dry_run or not confirm_write:
         planned = await async_start(hass, scenario, dry_run=True)
@@ -763,6 +764,7 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("strategy", default="gap_fill"): str,
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
+                vol.Optional("write_state", default=False): bool,
                 vol.Optional("change_reason", default=""): str,
             }
         ),
@@ -780,6 +782,7 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("recalibrate_sum", default=False): bool,
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
+                vol.Optional("write_state", default=False): bool,
                 vol.Optional("change_reason", default=""): str,
             }
         ),
@@ -816,7 +819,7 @@ def _schemas() -> dict[str, Any]:
                 vol.Optional("run_id"): str,
                 vol.Optional("dry_run", default=True): bool,
                 vol.Optional("confirm_write", default=False): bool,
-                vol.Optional("write_state", default=True): bool,
+                vol.Optional("write_state", default=False): bool,
             }
         ),
         SERVICE_DIFF: vol.Schema(

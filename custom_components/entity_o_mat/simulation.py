@@ -258,7 +258,7 @@ async def async_start(
     scenario: Scenario,
     *,
     dry_run: bool = True,
-    write_state: bool = True,
+    write_state: bool = False,
 ) -> SimulationRun:
     """Create (or plan) a simulation run."""
     run_id = uuid.uuid4().hex[:8]

@@ -98,8 +98,9 @@ Antworten stehen unter `service_response`. Snapshots liegen unter
 ## Stand
 
 Der komplette E2E-Lauf ist am 2026-12-05 grün durchgelaufen: Snapshot →
-Self-Diff → Restore auf `sensor.power_a_copy` (276 States, 1 Statistic) →
-Diff identisch → Undo → Zielfenster leer.
+Self-Diff → Restore auf `sensor.power_a_copy` → Diff identisch → Undo → leer,
+danach Clone (+Undo), Splice, Sanitize (+Undo), Simulator
+(`firmware_spike`, `hit_rate=1.0`, Cleanup), WebSocket und Panel-Asset.
 
 ## Verifikation in einem Rutsch
 

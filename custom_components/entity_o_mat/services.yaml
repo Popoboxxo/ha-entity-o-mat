@@ -417,6 +417,7 @@ simulate:
         boolean:
     write_state:
       name: Mirror state machine
-      default: true
+      description: Also create a live state (advanced; cleanup must wait for the recorder).
+      default: false
       selector:
         boolean:

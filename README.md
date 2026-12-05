@@ -26,7 +26,13 @@ Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
 | `storage.py` | Snapshot-Index + Append-only-JSONL-Journal in `.storage/entity_o_mat/` |
 | `services.py` | `entity_o_mat.snapshot` / `restore` / `diff` |
 | `scenario.py` | Szenario-YAML → Timelines + Ground Truth (Phase 2) |
-| `analysis.py` | Spike-/Dropout-/Reset-Scanner für den Ground-Truth-Vergleich |
+| `analysis.py` | Forensik: Footprint, Lücken, Spike-/Dropout-/Reset-Scanner |
+| `merge.py` | Splice-Strategien `gap_fill` / `overwrite` / `additive` |
+| `sanitize.py` | Spike-/Dropout-Entfernung, Skalierung, monotone Summen |
+| `clone.py` | Registry-Identität für Sandbox-Klone |
+| `simulation.py` | Szenario-Laufzeit: Start/Stop/Compare, `sim_*`-Namespace |
+| `ws_api.py` | `list_snapshots`, `preview`, `subscribe_progress` |
+| `panel.py` + `frontend/` | Sidebar-Panel (Vanilla Web Component) |
 
 **Services**
 
@@ -37,7 +43,17 @@ Der Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz testbar:
   **Phase 1 schreibt noch nicht in den Recorder**: der Plan wird validiert,
   optional journalisiert und meldet `recorder_written: false`. Der Schreibpfad
   folgt, sobald er gegen die geteilte HA-Testinstanz verifiziert ist.
-- `entity_o_mat.diff` — vergleicht zwei gespeicherte Snapshots.
+- `entity_o_mat.diff` — vergleicht zwei gespeicherte Snapshots (auch klon-übergreifend).
+- `entity_o_mat.clone` — legt eine neue Sandbox-Entität mit frischer `unique_id` an.
+- `entity_o_mat.splice` — Zeitraum aus einem Snapshot übernehmen (`gap_fill`/`overwrite`/`additive`).
+- `entity_o_mat.sanitize` — Spikes/Dropouts entfernen, skalieren, `sum` monoton rekalibrieren.
+- `entity_o_mat.analyze` — Footprint, Zustandslücken, Statistik-Löcher, Anomalien.
+- `entity_o_mat.simulate` — Szenario starten/stoppen/abfragen/bewerten (Ground Truth).
+- `entity_o_mat.undo` — letzte Mutation anhand des Receipts exakt rückgängig machen.
+
+Dazu ein Sidebar-Panel (`Entity-O-Mat`) und WebSocket-Kommandos
+`entity_o_mat/list_snapshots`, `entity_o_mat/preview`,
+`entity_o_mat/subscribe_progress`.
 
 Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 
@@ -48,7 +64,7 @@ Beispiel-Szenarien liegen unter [`docs/scenarios/`](docs/scenarios/).
 3. Integration „HA Entity-O-Mat" herunterladen und Home Assistant neu starten
 4. Einstellungen → Geräte & Dienste → Integration hinzufügen → „Entity-O-Mat"
 
-Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**.
+Minimale HA-Version: **2026.8.0** (siehe `hacs.json`); Zielversion ist **2026.11**. Manifest-Version: **0.2.0**.
 
 ## Struktur
 
@@ -64,7 +80,15 @@ custom_components/entity_o_mat/
 ├── storage.py           # Snapshot-Index + Journal
 ├── services.py          # snapshot/restore/diff-Handler + Registrierung
 ├── scenario.py          # Szenario-YAML + Ground Truth (Phase 2)
-├── analysis.py          # Spike-/Dropout-/Reset-Scanner (Phase 2)
+├── analysis.py          # Forensik + Spike-/Dropout-/Reset-Scanner
+├── merge.py             # Splice-Strategien
+├── sanitize.py          # Spike/Dropout/Scale/Sum-Recalibration
+├── clone.py             # Registry-Identität für Klone
+├── simulation.py        # Simulator-Laufzeit (start/stop/compare)
+├── ws_api.py            # WebSocket-Kommandos für das Panel
+├── panel.py             # Panel-Registrierung
+├── frontend/eom-panel.js
+├── recorder_writer.py   # Insert/Replace/Undo mit Receipt
 ├── strings.json         # Übersetzungs-Master
 ├── translations/en.json
 ├── services.yaml        # UI-Beschreibung der Services

@@ -6,7 +6,12 @@ Recorder-Pfad gegen eine echte Home-Assistant-2026.11-Installation:
 - `entity_o_mat.snapshot` liest echte `states`/`statistics`-Zeilen,
 - `entity_o_mat.restore` schreibt States + Statistics für eine Zielentität,
 - ein Snapshot der Kopie ist diff-identisch zur Quelle (I4 auf DB-Ebene),
-- `entity_o_mat.undo` entfernt exakt die geschriebenen Zeilen wieder.
+- `entity_o_mat.undo` entfernt exakt die geschriebenen Zeilen wieder,
+- `entity_o_mat.clone` eine neue Registry-Identität anlegt (und Undo sie entfernt),
+- `entity_o_mat.splice`/`sanitize` eine Timeline ersetzen und per Undo zurückrollen,
+- `entity_o_mat.simulate` ein Szenario schreibt, der Scanner den Spike findet
+  (`hit_rate=1.0`) und `stop` die Zeilen wieder entfernt,
+- WebSocket (`list_snapshots`, `preview`) und das Panel-Asset erreichbar sind.
 
 ## Aufsetzen
 
