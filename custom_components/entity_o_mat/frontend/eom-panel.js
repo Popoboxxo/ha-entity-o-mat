@@ -193,6 +193,8 @@ class EntityOMatPanel extends HTMLElement {
     this.querySelector("#snapshots").addEventListener("change", (event) => {
       this._selection = null;
       this.querySelector("#selInfo").textContent = "no range selected";
+      this.querySelector("#snapStart").value = "";
+      this.querySelector("#snapEnd").value = "";
       if (event.target.value) this._loadTimeline(event.target.value);
     });
     this.querySelector("#entity").addEventListener("change", () => this._refreshLive());
@@ -375,8 +377,8 @@ class EntityOMatPanel extends HTMLElement {
       this.querySelector("#selInfo").textContent = `${start} → ${end}`;
       const snapStart = this.querySelector("#snapStart");
       const snapEnd = this.querySelector("#snapEnd");
-      if (snapStart && !snapStart.value.trim()) snapStart.value = start;
-      if (snapEnd && !snapEnd.value.trim()) snapEnd.value = end;
+      if (snapStart) snapStart.value = start;
+      if (snapEnd) snapEnd.value = end;
     }
     this._drag = null;
     this._drawTimeline(this._timeline);
