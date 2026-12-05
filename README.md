@@ -10,8 +10,22 @@ Historie (Kurzzeit-`states` und Langzeit-`statistics`).
 
 ## Status
 
-Konzeptphase mit lauffähigem HACS-Grundgerüst. Diskussionsgrundlage:
-[`docs/architekturkonzept.md`](docs/architekturkonzept.md).
+Konzeptphase mit lauffähigem HACS-Grundgerüst; **Phase 1 (Engine) ist angefangen**.
+Diskussionsgrundlage: [`docs/architekturkonzept.md`](docs/architekturkonzept.md).
+
+Der Engine-Kern ist HA-frei und deshalb ohne laufende Home-Assistant-Instanz
+testbar:
+
+| Modul | Inhalt |
+|---|---|
+| `snapshot.py` | Deterministisches Snapshot-Format v1 (tar.gz, SHA-256, Content-Addressing) |
+| `recorder_adapter.py` | Recorder-Zeilen → normalisiertes Modell; DB-Zugriff nur im Executor (I1) |
+| `simulator.py` | Deterministische synthetische Sensoren inkl. Spike/Dropout/Reset (Phase-1-Seed) |
+| `engine.py` | Plan → Dry-Run → Commit → Journal, `diff_snapshots`, Invariante I4 |
+
+Noch nicht verdrahtet: die Services `snapshot`/`restore`/`diff` im Config Entry,
+der konkrete Recorder-SQL-Reader (hängt an der Ziel-HA-Version) und der
+Persistenz-Index in `.storage/entity_o_mat/`.
 
 ## Installation (HACS)
 
@@ -29,6 +43,10 @@ custom_components/entity_o_mat/
 ├── __init__.py          # Setup/Unload, Domain-Services
 ├── const.py             # DOMAIN, Service-Keys
 ├── config_flow.py       # Single Config Entry (VERSION = 1)
+├── snapshot.py          # Snapshot-Format v1 (deterministisch, I4)
+├── recorder_adapter.py  # Recorder-Zeilen ↔ Timeline, Executor-Pflicht (I1)
+├── simulator.py         # Deterministische synthetische Entitäten
+├── engine.py            # Plan/Dry-Run/Commit/Journal, Diff
 ├── strings.json         # Übersetzungs-Master
 ├── translations/en.json
 ├── services.yaml        # UI-Beschreibung der Services
@@ -40,7 +58,8 @@ docs/architekturkonzept.md
 ```
 
 Aktuell registriert die Integration einen `entity_o_mat.ping`-Service als
-Liveness-Check. Die eigentliche Engine folgt der Roadmap im Architekturkonzept.
+Liveness-Check. Die Engine-Module sind noch nicht an die Services angeschlossen;
+sie folgen der Roadmap im Architekturkonzept.
 
 ## Entwicklung
 
