@@ -211,3 +211,21 @@ def test_apply_allows_restore_into_a_free_window(session_factory) -> None:
     # Same snapshot, other target -> a free window, so this must work.
     apply_snapshot(hass, snapshot, "sensor.copy_two")
     assert session.scalar(select(func.count()).select_from(States)) == first * 2
+
+
+def test_repeated_undo_reports_no_removal(session_factory) -> None:
+    """A second undo must not claim it removed metadata again."""
+    hass = _Hass()
+    snapshot = _snapshot()
+    receipt = apply_snapshot(hass, snapshot, "sensor.copy")
+
+    first = undo_restore(hass, receipt)
+    assert first.deleted_states == len(snapshot.states)
+    assert first.removed_states_meta is True
+
+    second = undo_restore(hass, receipt)
+    assert second.deleted_states == 0
+    assert second.deleted_attributes == 0
+    assert second.deleted_statistics == 0
+    assert second.removed_states_meta is False
+    assert second.removed_statistics_meta is False
