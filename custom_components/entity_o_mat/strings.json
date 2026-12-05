@@ -66,6 +66,10 @@
         "change_reason": {
           "name": "Change reason",
           "description": "Reason recorded in the journal."
+        },
+        "confirm_write": {
+          "name": "Confirm recorder write",
+          "description": "Explicit safety gate for the recorder write; the write is undoable."
         }
       }
     },
@@ -80,6 +84,20 @@
         "snapshot_b": {
           "name": "Snapshot B",
           "description": "Content hash of the right snapshot."
+        }
+      }
+    },
+    "undo": {
+      "name": "Undo restore",
+      "description": "Delete exactly the recorder rows created by a restore.",
+      "fields": {
+        "receipt_id": {
+          "name": "Receipt ID",
+          "description": "Receipt returned by the restore action (defaults to the latest)."
+        },
+        "change_reason": {
+          "name": "Change reason",
+          "description": "Reason recorded in the journal."
         }
       }
     }

@@ -150,6 +150,23 @@ def _rows_to_statistics(
     return tuple(record for record in records if window.start <= record.ts <= window.end)
 
 
+def recorder_executor(hass: Any) -> Any:
+    """Return the recorder's DB executor when available (preferred by HA).
+
+    Home Assistant's recorder pool warns (and opens a slower extra connection)
+    when SQLAlchemy is used from an arbitrary executor thread.  The recorder's
+    own executor keeps the work on its dedicated DB thread.
+    """
+    try:
+        from homeassistant.components.recorder import (  # noqa: PLC0415
+            get_instance,
+        )
+
+        return get_instance(hass).async_add_executor_job
+    except Exception:  # recorder not set up (or HA-free tests)
+        return hass.async_add_executor_job
+
+
 async def async_load_entity(
     hass: Any,
     reader: RecorderReader,
@@ -161,12 +178,12 @@ async def async_load_entity(
 ) -> EntityTimeline:
     """Load one entity's timeline through the recorder, off the event loop.
 
-    ``hass.async_add_executor_job`` is the only execution path (I1).  The
-    reader performs the actual database access.
+    ``recorder_executor(hass)`` keeps the DB work on the recorder's dedicated
+    executor thread (I1); the HA-free tests fall back to ``hass``'s executor.
     """
     statistic_id = statistic_id or entity_id
 
-    state_rows, statistic_rows, statistics_meta_row = await hass.async_add_executor_job(
+    state_rows, statistic_rows, statistics_meta_row = await recorder_executor(hass)(
         _fetch_all, reader, entity_id, statistic_id, window
     )
 

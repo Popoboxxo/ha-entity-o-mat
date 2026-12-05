@@ -130,3 +130,53 @@ class FileJournal:
 
     def __len__(self) -> int:
         return len(self.read())
+
+
+class ReceiptStore:
+    """Persistent inventory of restore receipts (needed for undo)."""
+
+    def __init__(self, storage_dir: str | Path) -> None:
+        self.storage_dir = Path(storage_dir)
+        self.path = self.storage_dir / "receipts.json"
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if not self.path.is_file():
+            return {}
+        payload = json.loads(self.path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+
+    def _save(self, payload: dict[str, dict[str, Any]]) -> None:
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_suffix(".json.tmp")
+        temp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        temp.replace(self.path)
+
+    def add(self, receipt: Any) -> Any:
+        payload = self._load()
+        payload[receipt.receipt_id] = receipt.as_dict()
+        self._save(payload)
+        return receipt
+
+    def get(self, receipt_id: str) -> Any:
+        from .recorder_writer import RestoreReceipt  # noqa: PLC0415
+
+        payload = self._load().get(receipt_id)
+        return None if payload is None else RestoreReceipt.from_dict(payload)
+
+    def latest(self) -> Any:
+        from .recorder_writer import RestoreReceipt  # noqa: PLC0415
+
+        payload = self._load()
+        if not payload:
+            return None
+        newest = max(payload.values(), key=lambda item: item.get("applied_at", ""))
+        return RestoreReceipt.from_dict(newest)
+
+    def all(self) -> list[Any]:
+        from .recorder_writer import RestoreReceipt  # noqa: PLC0415
+
+        entries = [RestoreReceipt.from_dict(item) for item in self._load().values()]
+        return sorted(entries, key=lambda item: item.applied_at)

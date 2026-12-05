@@ -126,3 +126,12 @@ def test_warnings_flag_empty_coverage() -> None:
     empty = EntityTimeline(entity_id="sensor.empty", states=(), statistics=())
     plan = plan_snapshot(empty, WINDOW)
     assert "snapshot contains no states" in plan.warnings
+
+
+def test_diff_allows_cross_entity_comparison() -> None:
+    source = timeline_to_snapshot(_timeline(), WINDOW)
+    clone = commit(plan_restore(source, target_entity_id="sensor.clone")).snapshot
+    difference = diff_snapshots(source, clone)
+    assert difference.identical
+    assert difference.entity_id == source.entity_id
+    assert difference.entity_b == "sensor.clone"

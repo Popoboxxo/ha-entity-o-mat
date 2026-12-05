@@ -4,18 +4,18 @@ Handlers are plain coroutines taking ``(hass, call)`` so they can be tested
 without the Home Assistant service registry.  ``async_register_services`` is
 the only Home Assistant-facing entry point and performs the lazy imports.
 
-Safety posture (phase 1):
+Safety posture:
 
 * every mutating action defaults to ``dry_run=true`` (I3),
-* ``restore`` plans and journals but does **not** write into the recorder yet —
-  the write path needs the shared HA test instance for verification,
+* ``restore`` stays plan-only unless ``confirm_write=true`` is passed; a real
+  write stores a receipt so ``undo`` can remove exactly those rows (I2),
 * nothing is persisted unless ``dry_run`` is false.
 """
 
 from __future__ import annotations
 
 import functools
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,9 +25,11 @@ from .const import (
     SERVICE_DIFF,
     SERVICE_RESTORE,
     SERVICE_SNAPSHOT,
+    SERVICE_UNDO,
 )
 from .engine import (
     CommitResult,
+    JournalEntry,
     Plan,
     commit,
     diff_snapshots,
@@ -39,15 +41,26 @@ from .recorder_adapter import (
     async_load_entity,
     read_entity_meta,
     read_restore_state,
+    recorder_executor,
 )
+from .recorder_writer import RestoreConflictError, apply_snapshot, undo_restore
 from .snapshot import Snapshot, SnapshotStore, Window, to_iso_z
-from .storage import FileJournal, SnapshotIndex, SnapshotIndexEntry
+from .storage import (
+    FileJournal,
+    ReceiptStore,
+    SnapshotIndex,
+    SnapshotIndexEntry,
+)
 
 DEFAULT_WINDOW = timedelta(hours=24)
 RESTORE_NOTE = (
-    "restore is plan-only in phase 1: the snapshot payload is validated and "
-    "journalized, but the recorder write is not enabled until it has been "
-    "verified against the shared HA test instance"
+    "restore stays plan-only unless confirm_write=true is passed explicitly; "
+    "with confirm_write the snapshot is written into the recorder and a "
+    "receipt is stored for entity_o_mat.undo"
+)
+WRITE_DISABLED_NOTE = (
+    "restore was planned but not written: pass confirm_write=true (and "
+    "dry_run=false) to allow the recorder write"
 )
 
 
@@ -141,10 +154,11 @@ async def async_handle_snapshot(hass: Any, call: Any) -> dict[str, Any]:
 
 
 async def async_handle_restore(hass: Any, call: Any) -> dict[str, Any]:
-    """Load a snapshot and plan the restore onto a target entity."""
+    """Load a snapshot, plan the restore and optionally write it."""
     data = dict(call.data)
     snapshot_id: str = data["snapshot_id"]
     dry_run = bool(data.get("dry_run", True))
+    confirm_write = bool(data.get("confirm_write", False))
 
     store = SnapshotStore(_blob_dir(hass))
     try:
@@ -158,20 +172,84 @@ async def async_handle_restore(hass: Any, call: Any) -> dict[str, Any]:
         dry_run=dry_run,
         change_reason=data.get("change_reason", ""),
     )
-    result = commit(plan)
 
-    if not dry_run:
-        await hass.async_add_executor_job(FileJournal(_storage_dir(hass)).append, result.journal)
+    if dry_run or not confirm_write:
+        result = commit(plan)
+        if not dry_run:
+            await hass.async_add_executor_job(
+                FileJournal(_storage_dir(hass)).append, result.journal
+            )
+        response = _plan_response(plan, result, stored=False)
+        response.update(
+            {
+                "recorder_written": False,
+                "note": RESTORE_NOTE if dry_run else WRITE_DISABLED_NOTE,
+                "source_snapshot_id": snapshot_id,
+            }
+        )
+        return response
+
+    try:
+        # Only mirror the state machine for a true restore of the same entity.
+        # A clone target is not registered yet; a live state would make the
+        # recorder queue rows that a later cleanup can invalidate.
+        same_entity = plan.entity_id == snapshot.entity_id
+        receipt = await recorder_executor(hass)(
+            apply_snapshot, hass, plan.expected, plan.entity_id, same_entity
+        )
+    except RestoreConflictError as err:
+        raise _validation_error(str(err)) from err
+
+    result = commit(plan)
+    entry = replace(result.journal, details={"receipt_id": receipt.receipt_id})
+    await hass.async_add_executor_job(ReceiptStore(_storage_dir(hass)).add, receipt)
+    await hass.async_add_executor_job(FileJournal(_storage_dir(hass)).append, entry)
 
     response = _plan_response(plan, result, stored=False)
     response.update(
         {
-            "recorder_written": False,
+            "recorder_written": True,
             "note": RESTORE_NOTE,
             "source_snapshot_id": snapshot_id,
+            "receipt_id": receipt.receipt_id,
+            "receipt": receipt.as_dict(),
+            "journal": entry.as_dict(),
         }
     )
     return response
+
+
+async def async_handle_undo(hass: Any, call: Any) -> dict[str, Any]:
+    """Undo a restore by deleting exactly the rows in its receipt."""
+    data = dict(call.data)
+    receipt_id: str | None = data.get("receipt_id")
+    store = ReceiptStore(_storage_dir(hass))
+
+    if receipt_id:
+        receipt = await hass.async_add_executor_job(store.get, receipt_id)
+    else:
+        receipt = await hass.async_add_executor_job(store.latest)
+    if receipt is None:
+        raise _validation_error(
+            "no restore receipt found"
+            + (f" for {receipt_id!r}" if receipt_id else " (run a restore first)")
+        )
+
+    outcome = await recorder_executor(hass)(undo_restore, hass, receipt)
+    entry = JournalEntry(
+        ts=to_iso_z(datetime.now(tz=UTC)),
+        action="undo",
+        entity_id=receipt.entity_id,
+        snapshot_hash=receipt.snapshot_id,
+        dry_run=False,
+        change_reason=data.get("change_reason", ""),
+        details=asdict(outcome),
+    )
+    await hass.async_add_executor_job(FileJournal(_storage_dir(hass)).append, entry)
+
+    payload = asdict(outcome)
+    payload["journal"] = entry.as_dict()
+    return payload
 
 
 async def async_handle_diff(hass: Any, call: Any) -> dict[str, Any]:
@@ -214,6 +292,13 @@ def _schemas() -> dict[str, Any]:
                 vol.Required("snapshot_id"): str,
                 vol.Optional("entity_id"): str,
                 vol.Optional("dry_run", default=True): bool,
+                vol.Optional("confirm_write", default=False): bool,
+                vol.Optional("change_reason", default=""): str,
+            }
+        ),
+        SERVICE_UNDO: vol.Schema(
+            {
+                vol.Optional("receipt_id"): str,
                 vol.Optional("change_reason", default=""): str,
             }
         ),
@@ -234,6 +319,7 @@ async def async_register_services(hass: Any) -> None:
         SERVICE_SNAPSHOT: async_handle_snapshot,
         SERVICE_RESTORE: async_handle_restore,
         SERVICE_DIFF: async_handle_diff,
+        SERVICE_UNDO: async_handle_undo,
     }
     for service, schema in _schemas().items():
         if hass.services.has_service(DOMAIN, service):

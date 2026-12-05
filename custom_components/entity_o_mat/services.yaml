@@ -70,6 +70,14 @@ restore:
       default: true
       selector:
         boolean:
+    confirm_write:
+      name: Confirm recorder write
+      description: >-
+        Explicit safety gate. A restore only writes into the recorder when this
+        is true and dry_run is false; the write is undoable via entity_o_mat.undo.
+      default: false
+      selector:
+        boolean:
     change_reason:
       name: Change reason
       description: Reason recorded in the journal.
@@ -90,5 +98,22 @@ diff:
       name: Snapshot B
       description: Content hash of the right snapshot.
       required: true
+      selector:
+        text:
+
+undo:
+  name: Undo restore
+  description: >-
+    Delete exactly the recorder rows created by a restore, using its receipt.
+    Without receipt_id the most recent restore is undone.
+  fields:
+    receipt_id:
+      name: Receipt ID
+      description: Receipt returned by the restore action (defaults to the latest).
+      selector:
+        text:
+    change_reason:
+      name: Change reason
+      description: Reason recorded in the journal.
       selector:
         text:

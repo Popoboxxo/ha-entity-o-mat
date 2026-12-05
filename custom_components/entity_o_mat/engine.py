@@ -27,7 +27,7 @@ from .snapshot import (
     to_iso_z,
 )
 
-Action = Literal["snapshot", "restore", "diff", "analyze", "splice", "sanitize"]
+Action = Literal["snapshot", "restore", "diff", "analyze", "splice", "sanitize", "undo"]
 ChangeKind = Literal["noop", "create", "update", "replace"]
 
 
@@ -41,6 +41,7 @@ class JournalEntry:
     snapshot_hash: str
     dry_run: bool
     change_reason: str = ""
+    details: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +51,7 @@ class JournalEntry:
             "snapshot_hash": self.snapshot_hash,
             "dry_run": self.dry_run,
             "change_reason": self.change_reason,
+            "details": self.details,
         }
 
 
@@ -108,6 +110,7 @@ class SnapshotDiff:
     """Structural difference between two snapshots of the same entity."""
 
     entity_id: str
+    entity_b: str | None = None
     states_added: int = 0
     states_removed: int = 0
     states_changed: int = 0
@@ -227,12 +230,11 @@ def commit(plan: Plan, *, journal: Journal | None = None) -> CommitResult:
 
 
 def diff_snapshots(left: Snapshot, right: Snapshot) -> SnapshotDiff:
-    """Compare two snapshots by timestamp key."""
-    if left.entity_id != right.entity_id:
-        raise ValueError(
-            f"cannot diff different entities: {left.entity_id!r} vs {right.entity_id!r}"
-        )
+    """Compare two snapshots by timestamp key.
 
+    Different entity IDs are allowed on purpose: comparing a clone against its
+    source is how the restore/clone round trip is verified.
+    """
     left_states = {record.ts: record for record in left.states}
     right_states = {record.ts: record for record in right.states}
     added, removed, changed = _diff_maps(left_states, right_states, lambda a, b: a == b)
@@ -245,6 +247,7 @@ def diff_snapshots(left: Snapshot, right: Snapshot) -> SnapshotDiff:
 
     return SnapshotDiff(
         entity_id=left.entity_id,
+        entity_b=None if left.entity_id == right.entity_id else right.entity_id,
         states_added=added,
         states_removed=removed,
         states_changed=changed,

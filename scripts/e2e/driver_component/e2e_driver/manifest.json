@@ -1,0 +1,11 @@
+{
+  "domain": "e2e_driver",
+  "name": "Entity-O-Mat E2E Driver",
+  "codeowners": [],
+  "dependencies": ["recorder"],
+  "documentation": "https://github.com/Popoboxxo/ha-entity-o-mat",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "requirements": [],
+  "version": "1.0.0"
+}

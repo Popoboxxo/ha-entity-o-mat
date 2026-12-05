@@ -358,9 +358,7 @@ Ablage: Index in `.storage/entity_o_mat/`, Blobs unter `entity_o_mat/snapshots/`
 ## 10. Offene Fragen / nächste Schritte
 
 1. ~~Ziel-HA-Version festlegen~~ — **entschieden: 2026.11** (Recorder-Schema v53; `db_schema.States/StateAttributes/StatesMeta/Statistics/StatisticsMeta`, Session via `session_scope(hass=..., read_only=True)`).
-2. Snapshot-Kompression: `gzip` vs. `zstd` — Hash-Stabilität prüfen.
-3. `states`-Splicing: Gap-Fill akzeptieren oder echte `old_state_id`-Rekonstruktion?
-4. Soll der Simulator dauerhaft als HACS-Test-Suite dienen oder auch als UI-Feature
-   („Demo-Modus" im Panel) sichtbar sein?
-5. Soll dieses Konzept zusätzlich als Needs/Requirements/ADRs in einem ReqogniLoom-
-   Workspace erfasst werden? (Derzeit nur als Repo-Dokument.)
+2. ~~Snapshot-Kompression: `gzip` vs. `zstd`~~ — **entschieden: gzip** (stdlib, deterministisch), siehe [`adr/0001-snapshot-compression.md`](adr/0001-snapshot-compression.md).
+3. ~~`states`-Splicing: Gap-Fill oder `old_state_id`-Rekonstruktion?~~ — **entschieden: Gap-Fill ohne Kettenrekonstruktion**, siehe [`adr/0002-restore-gap-fill.md`](adr/0002-restore-gap-fill.md).
+4. ~~Simulator: Test-Suite oder UI-Feature?~~ — **entschieden: Test-Suite zuerst, UI-Demo mit Phase 5**, siehe [`adr/0003-simulator-role.md`](adr/0003-simulator-role.md).
+5. ~~Konzept zusätzlich in ReqogniLoom erfassen?~~ — **entschieden: vorerst nein**, ADRs liegen im Repo, siehe [`adr/0004-loom-capture.md`](adr/0004-loom-capture.md).

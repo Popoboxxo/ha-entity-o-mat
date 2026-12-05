@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""End-to-end check against a real Home Assistant 2026.11 instance.
+
+Run with the test instance's interpreter (it ships aiohttp):
+
+    /home/hermes/ha-test/venv/bin/python scripts/e2e/run_e2e.py \
+        --base-url http://127.0.0.1:8123 \
+        --token-file /home/hermes/ha-test/token
+
+What it proves (in order):
+
+1. onboarding + long-lived access token work,
+2. ``entity_o_mat.snapshot`` reads real ``states``/``statistics`` rows,
+3. ``entity_o_mat.diff`` reports identical content for the same snapshot,
+4. ``entity_o_mat.restore`` with ``confirm_write`` writes rows for a new entity,
+5. a snapshot of the restored entity diffs identical to the source (I4 at DB level),
+6. ``entity_o_mat.undo`` removes exactly the written rows again.
+
+The script is idempotent per run: it always restores into
+``sensor.power_a_copy`` and undoes that restore at the end.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+SOURCE_ENTITY = "sensor.power_a_sensor"
+TARGET_ENTITY = "sensor.power_a_copy"
+POWER_INPUT = "input_number.power_a"
+ENERGY_INPUT = "input_number.energy_a"
+
+
+class E2EFailure(RuntimeError):
+    pass
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class Harness:
+    def __init__(self, session: aiohttp.ClientSession, base_url: str, token: str) -> None:
+        self.session = session
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+
+    async def get(self, path: str) -> Any:
+        async with self.session.get(self.base_url + path, headers=self.headers) as resp:
+            body = await resp.text()
+            if resp.status >= 400:
+                raise E2EFailure(f"GET {path} -> {resp.status}: {body[:400]}")
+            return json.loads(body) if body else None
+
+    async def post(self, path: str, payload: Any) -> Any:
+        async with self.session.post(
+            self.base_url + path, headers=self.headers, json=payload
+        ) as resp:
+            body = await resp.text()
+            if resp.status >= 400:
+                raise E2EFailure(f"POST {path} -> {resp.status}: {body[:400]}")
+            return json.loads(body) if body else None
+
+    async def call(
+        self, domain: str, service: str, data: dict[str, Any], *, response: bool = False
+    ) -> Any:
+        url = f"/api/services/{domain}/{service}"
+        if response:
+            url += "?return_response"
+        result = await self.post(url, data)
+        if response and isinstance(result, dict):
+            return result.get("service_response", result)
+        return result
+
+    async def state(self, entity_id: str) -> dict[str, Any] | None:
+        try:
+            return await self.get(f"/api/states/{entity_id}")
+        except E2EFailure:
+            return None
+
+    async def wait_ready(self, timeout_s: int = 180) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                async with self.session.get(self.base_url + "/api/onboarding") as resp:
+                    if resp.status < 500:
+                        return
+            except aiohttp.ClientError:
+                pass
+            await asyncio.sleep(2)
+        raise E2EFailure("Home Assistant did not become ready in time")
+
+    async def ensure_services(self, timeout_s: int = 60) -> None:
+        required = {
+            "entity_o_mat.snapshot",
+            "entity_o_mat.restore",
+            "entity_o_mat.diff",
+            "entity_o_mat.undo",
+        }
+        deadline = time.monotonic() + timeout_s
+        missing: set[str] = required
+        while time.monotonic() < deadline:
+            services = await self.get("/api/services")
+            names = {
+                item["domain"] + "." + service
+                for item in services
+                for service in item.get("services", {})
+            }
+            missing = required - names
+            if not missing:
+                return
+            await asyncio.sleep(2)
+        raise E2EFailure(f"services not registered: {sorted(missing)}")
+
+    async def ensure_config_entry(self) -> None:
+        """Create the config entry through the REST config-flow API."""
+        entries = await self.get("/api/config/config_entries/entry?domain=entity_o_mat")
+        if entries:
+            return
+
+        result = await self.post("/api/config/config_entries/flow", {"handler": "entity_o_mat"})
+        if result.get("type") == "form":
+            result = await self.post(
+                f"/api/config/config_entries/flow/{result['flow_id']}",
+                {},
+            )
+        if result.get("type") not in ("create_entry", "abort"):
+            raise E2EFailure(f"config flow did not complete: {result}")
+        if result.get("type") == "abort" and result.get("reason") != "already_configured":
+            raise E2EFailure(f"config flow aborted: {result.get('reason')}")
+
+
+async def _token_is_valid(session: aiohttp.ClientSession, base_url: str, token: str) -> bool:
+    async with session.get(
+        base_url + "/api/", headers={"Authorization": f"Bearer {token}"}
+    ) as resp:
+        return resp.status == 200
+
+
+async def _login_token(session: aiohttp.ClientSession, base_url: str) -> str:
+    """Log in with the E2E owner credentials and return an access token."""
+    client_id = base_url.rstrip("/") + "/"
+    async with session.post(
+        base_url + "/auth/login_flow",
+        json={
+            "client_id": client_id,
+            "handler": "homeassistant",
+            "redirect_uri": client_id,
+        },
+    ) as resp:
+        body = await resp.text()
+        if resp.status >= 400:
+            raise E2EFailure(f"login flow start failed: {resp.status} {body[:400]}")
+        flow_id = json.loads(body)["flow_id"]
+
+    async with session.post(
+        base_url + f"/auth/login_flow/{flow_id}",
+        json={
+            "client_id": client_id,
+            "username": "e2e",
+            "password": "entity-o-mat-e2e",
+        },
+    ) as resp:
+        body = await resp.text()
+        if resp.status >= 400:
+            raise E2EFailure(f"login failed: {resp.status} {body[:400]}")
+        auth_code = json.loads(body).get("result")
+        if not auth_code:
+            raise E2EFailure(f"login flow returned no code: {body[:400]}")
+
+    async with session.post(
+        base_url + "/auth/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": auth_code,
+            "client_id": client_id,
+        },
+    ) as resp:
+        body = await resp.text()
+        if resp.status >= 400:
+            raise E2EFailure(f"token exchange failed: {resp.status} {body[:400]}")
+        return json.loads(body)["access_token"]
+
+
+async def create_token(session: aiohttp.ClientSession, base_url: str, token_file: Path) -> str:
+    """Return a valid stored token, log in, or complete onboarding once."""
+    if token_file.is_file():
+        token = token_file.read_text(encoding="utf-8").strip()
+        if token and await _token_is_valid(session, base_url, token):
+            return token
+        if token:
+            # Expired access token: refresh by logging in with the E2E owner.
+            token = await _login_token(session, base_url)
+            token_file.write_text(token + "\n", encoding="utf-8")
+            token_file.chmod(0o600)
+            return token
+
+    async with session.get(base_url + "/api/onboarding") as resp:
+        steps = await resp.json()
+    user_step = next((step for step in steps if step.get("step") == "user"), None)
+    if user_step is None:
+        raise E2EFailure("onboarding endpoint unavailable")
+
+    if user_step.get("done"):
+        token = os.environ.get("HA_TOKEN", "").strip()
+        if not token:
+            raise E2EFailure("instance is already onboarded; pass HA_TOKEN or write the token file")
+        token_file.write_text(token + "\n", encoding="utf-8")
+        token_file.chmod(0o600)
+        return token
+
+    client_id = base_url.rstrip("/") + "/"
+    payload = {
+        "client_id": client_id,
+        "name": "E2E Runner",
+        "username": "e2e",
+        "password": "entity-o-mat-e2e",
+        "language": "de",
+    }
+    async with session.post(base_url + "/api/onboarding/users", json=payload) as resp:
+        body = await resp.text()
+        if resp.status >= 400:
+            raise E2EFailure(f"onboarding user failed: {resp.status} {body[:400]}")
+        auth_code = json.loads(body)["auth_code"]
+
+    form = {
+        "grant_type": "authorization_code",
+        "code": auth_code,
+        "client_id": client_id,
+    }
+    async with session.post(base_url + "/auth/token", data=form) as resp:
+        body = await resp.text()
+        if resp.status >= 400:
+            raise E2EFailure(f"token exchange failed: {resp.status} {body[:400]}")
+        token = json.loads(body)["access_token"]
+
+    token_file.write_text(token + "\n", encoding="utf-8")
+    token_file.chmod(0o600)
+    return token
+
+
+async def generate_history(harness: Harness, rounds: int = 45) -> None:
+    """Drive two helper entities for ~45s so the recorder has fresh states."""
+    for index in range(rounds):
+        power = 120 + (index % 10) * 15
+        energy = 100.0 + index * 0.05
+        await harness.call("input_number", "set_value", {"entity_id": POWER_INPUT, "value": power})
+        await harness.call(
+            "input_number", "set_value", {"entity_id": ENERGY_INPUT, "value": energy}
+        )
+        if index % 5 == 0:
+            print(f"  history {index + 1}/{rounds}", flush=True)
+        await asyncio.sleep(1)
+
+
+async def import_statistics(harness: Harness, now: datetime) -> None:
+    """Seed two hourly statistics rows through the E2E driver component.
+
+    The recorder would only compile hourly statistics at minute :55, which is
+    too slow for a repeatable check, so the test driver imports them through
+    the official ``async_import_statistics`` API.
+    """
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    points = []
+    for offset, mean in ((-2, 118.0), (-1, 124.0), (0, 131.0)):
+        start = hour + timedelta(hours=offset)
+        points.append(
+            {
+                "start": _iso(start),
+                "mean": mean,
+                "min": mean - 8,
+                "max": mean + 9,
+                "state": mean,
+            }
+        )
+    await harness.call(
+        "e2e_driver",
+        "import_statistics",
+        {
+            "entity_id": SOURCE_ENTITY,
+            "unit_of_measurement": "W",
+            "points": points,
+        },
+    )
+    await asyncio.sleep(3)
+
+
+async def wait_for_statistics(
+    harness: Harness, window_start: datetime, timeout_s: int
+) -> dict[str, Any]:
+    """Wait until the recorder compiled long-term statistics for the source."""
+    deadline = time.monotonic() + timeout_s
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        try:
+            result = await harness.call(
+                "recorder",
+                "get_statistics",
+                {
+                    "start_time": _iso(window_start),
+                    "statistic_ids": [SOURCE_ENTITY],
+                    "period": "hour",
+                    "types": ["mean", "state"],
+                },
+                response=True,
+            )
+        except E2EFailure as err:
+            print(f"  statistics probe {attempt}: {err}", flush=True)
+            await asyncio.sleep(10)
+            continue
+
+        statistics = result.get("statistics", result) if isinstance(result, dict) else None
+        rows = statistics.get(SOURCE_ENTITY) if isinstance(statistics, dict) else None
+        if rows:
+            print(f"  statistics available after {attempt} probes", flush=True)
+            return result
+        if attempt % 6 == 0:
+            print(f"  waiting for statistics ({attempt} probes)", flush=True)
+        await asyncio.sleep(10)
+    raise E2EFailure(
+        f"no long-term statistics for {SOURCE_ENTITY} within {timeout_s}s; "
+        "check recorder/statistics in the HA log"
+    )
+
+
+async def run(args: argparse.Namespace) -> None:
+    token_file = Path(args.token_file)
+    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        harness = Harness(session, args.base_url, token="")
+        await harness.wait_ready()
+
+        token = await create_token(session, args.base_url, token_file)
+        harness = Harness(session, args.base_url, token=token)
+        await harness.ensure_config_entry()
+        await harness.ensure_services()
+        print("config entry loaded, services registered", flush=True)
+
+        now = datetime.now(tz=UTC)
+        window_start = now - timedelta(minutes=90)
+        window_end = now + timedelta(minutes=1)
+
+        print("generating recorder history", flush=True)
+        await generate_history(harness)
+        await import_statistics(harness, datetime.now(tz=UTC))
+        await wait_for_statistics(harness, window_start, args.statistics_timeout)
+
+        snapshot_payload = {
+            "entity_id": SOURCE_ENTITY,
+            "start": _iso(window_start),
+            "end": _iso(window_end),
+            "dry_run": False,
+        }
+        print("snapshot source", flush=True)
+        source = await harness.call("entity_o_mat", "snapshot", snapshot_payload, response=True)
+        snapshot_id = source["snapshot_id"]
+        if not source.get("stored"):
+            raise E2EFailure(f"snapshot not stored: {source}")
+        if source["counts"]["states"] == 0 or source["counts"]["statistics"] == 0:
+            raise E2EFailure(f"snapshot is incomplete: {source['counts']}")
+        print(f"  snapshot {snapshot_id[:16]}… {source['counts']}", flush=True)
+
+        same = await harness.call(
+            "entity_o_mat",
+            "diff",
+            {"snapshot_a": snapshot_id, "snapshot_b": snapshot_id},
+            response=True,
+        )
+        if not same.get("identical"):
+            raise E2EFailure(f"self diff is not identical: {same}")
+        print("self diff identical", flush=True)
+
+        print("clearing target entity", flush=True)
+        await harness.call("e2e_driver", "clear_entity", {"entity_id": TARGET_ENTITY})
+        # Let the recorder commit its queue before writing rows for the target.
+        await asyncio.sleep(3)
+
+        restore_payload = {
+            "snapshot_id": snapshot_id,
+            "entity_id": TARGET_ENTITY,
+            "dry_run": False,
+            "confirm_write": True,
+            "change_reason": "e2e clone",
+        }
+        print("restore into target", flush=True)
+        restore = await harness.call("entity_o_mat", "restore", restore_payload, response=True)
+        if not restore.get("recorder_written"):
+            raise E2EFailure(f"restore did not write: {restore}")
+        receipt_id = restore["receipt_id"]
+        if not restore["receipt"]["state_row_ids"]:
+            raise E2EFailure(f"restore wrote no state rows: {restore['receipt']}")
+        print(
+            f"  wrote {len(restore['receipt']['state_row_ids'])} states, "
+            f"{len(restore['receipt']['statistics_row_ids'])} statistics",
+            flush=True,
+        )
+
+        copy = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": TARGET_ENTITY,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        comparison = await harness.call(
+            "entity_o_mat",
+            "diff",
+            {"snapshot_a": snapshot_id, "snapshot_b": copy["snapshot_id"]},
+            response=True,
+        )
+        if not comparison.get("identical"):
+            raise E2EFailure(f"restored copy differs from source: {comparison}")
+        print("restored copy diffs identical to source (I4 at DB level)", flush=True)
+
+        print("undo restore", flush=True)
+        undone = await harness.call(
+            "entity_o_mat", "undo", {"receipt_id": receipt_id}, response=True
+        )
+        if undone["deleted_states"] == 0:
+            raise E2EFailure(f"undo deleted no states: {undone}")
+        print(f"  deleted {undone['deleted_states']} states", flush=True)
+
+        after = await harness.call(
+            "entity_o_mat",
+            "snapshot",
+            {
+                "entity_id": TARGET_ENTITY,
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "dry_run": False,
+            },
+            response=True,
+        )
+        if after["counts"]["states"] != 0:
+            raise E2EFailure(f"undo left states behind: {after['counts']}")
+        print("undo verified: target window is empty", flush=True)
+
+    print("\nE2E PASS")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url", default="http://127.0.0.1:8123")
+    parser.add_argument("--token-file", default="/home/hermes/ha-test/token")
+    parser.add_argument("--statistics-timeout", type=int, default=120)
+    args = parser.parse_args()
+    try:
+        asyncio.run(run(args))
+    except E2EFailure as err:
+        print(f"\nE2E FAIL: {err}", file=sys.stderr)
+        raise SystemExit(1) from err
+
+
+if __name__ == "__main__":
+    main()

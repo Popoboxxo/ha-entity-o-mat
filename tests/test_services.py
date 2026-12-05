@@ -140,7 +140,7 @@ def test_restore_plans_and_journals_without_writing(tmp_path, monkeypatch) -> No
     assert response["entity_id"] == "sensor.copy"
     assert response["change"] == "create"
     assert response["recorder_written"] is False
-    assert response["note"] == svc.RESTORE_NOTE
+    assert response["note"] == svc.WRITE_DISABLED_NOTE
 
     journal = FileJournal(tmp_path / ".storage" / "entity_o_mat")
     rows = journal.read()
@@ -192,3 +192,14 @@ def test_diff_reports_changed_timeline(tmp_path, monkeypatch) -> None:
     assert response["entity_id"] == "sensor.a"
     assert response["identical"] is False
     assert response["states_added"] >= 1
+
+
+def test_undo_without_receipt_is_rejected(tmp_path, monkeypatch) -> None:
+    _patch(monkeypatch)
+    hass = _Hass(tmp_path)
+    try:
+        asyncio.run(svc.async_handle_undo(hass, _Call()))
+    except Exception as err:  # ServiceValidationError from the fake HA package
+        assert "no restore receipt" in str(err)
+    else:  # pragma: no cover - defensive
+        raise AssertionError("expected a validation error")

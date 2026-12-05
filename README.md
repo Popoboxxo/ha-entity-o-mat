@@ -85,6 +85,15 @@ Neben den drei Engine-Services bleibt `entity_o_mat.ping` als Liveness-Check bes
 python3 -m pip install -r tests/requirements.txt
 python3 -m pytest tests/ -q
 
+# Recorder-ORM-Tests (HA-venv, echte 2026.11-Modelle)
+/home/hermes/ha-test/venv/bin/python -m pytest tests_ha -q
+
+# E2E gegen eine echte HA-2026.11-Instanz (Recorder, Restore, Undo)
+scripts/e2e/setup_instance.sh
+/home/hermes/ha-test/venv/bin/hass --config /home/hermes/ha-test/config \
+  --skip-pip --ignore-os-check
+/home/hermes/ha-test/venv/bin/python scripts/e2e/run_e2e.py
+
 # Lint
 uvx ruff@0.16.3 check .
 uvx ruff@0.16.3 format --check .
@@ -95,6 +104,7 @@ python3 .agent-meta/scripts/sync.py --config .meta-config/project.yaml
 
 ## Dokumente
 
+- [`docs/adr/`](docs/adr/) — getroffene Entscheidungen (Kompression, Restore-Semantik, Simulator, Loom)
 - [`docs/architekturkonzept.md`](docs/architekturkonzept.md) — sortierte Gedanken,
   Machbarkeit, Kooperationspartner, Schichtarchitektur, die fünf Funktionssäulen,
   Snapshot-Format, Invarianten, Roadmap und den **Entity-Simulator**.
