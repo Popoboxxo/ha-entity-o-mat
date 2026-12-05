@@ -1,0 +1,14 @@
+{
+  "domain": "entity_o_mat",
+  "name": "HA Entity-O-Mat",
+  "after_dependencies": ["recorder"],
+  "codeowners": ["@Popoboxxo"],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/Popoboxxo/ha-entity-o-mat",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/Popoboxxo/ha-entity-o-mat/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

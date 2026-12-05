@@ -1,0 +1,136 @@
+# .meta-config/project.yaml — Projekt-Konfiguration für agent-meta
+# gehörst dem Projekt, NICHT dem .agent-meta-Submodul.
+
+project:
+  name: ha-entity-o-mat
+  prefix: eom
+  short: entity-o-mat
+
+agent-meta-version: 2.0.0-beta.9
+
+orchestrator:
+  mode: advisory
+
+auto_commit:
+  mode: auto
+  triggers:
+  - task-boundary
+
+ai-providers:
+- Claude
+- Gemini
+- Opencode
+
+dod-preset: rapid-prototyping
+
+platforms:
+- hacs
+
+roles:
+- agent-meta-manager
+- bug-feature-analyzer
+- code-reviewer
+- concept-architect
+- concept-reviewer
+- concept-specifier
+- developer
+- devops-engineer
+- documenter
+- explorer
+- git
+- ideation
+- junior-developer
+- meta-feedback
+- orchestrator
+- release
+- requirements
+- senior-developer
+- tester
+- validator
+
+variables:
+  PROJECT_NAME: ha-entity-o-mat
+  PROJECT_DESCRIPTION: Home Assistant HACS Custom Integration Entity-O-Mat — Werkbank zum Analysieren, Sichern, Klonen, Migrieren und Simulieren einzelner Entitäten inklusive Recorder-Historie.
+  PROJECT_GOAL: Eine schlanke, robuste HACS-Integration (custom_components/entity_o_mat) bereitstellen, die Entitäten verlustfrei snapshotet, klont, migriert und simuliert — mit Dry-Run, Journal und Round-Trip-Verifikation.
+  PLATFORM: Home Assistant (HACS Custom Integration)
+  RUNTIME: Home Assistant Core
+  PROJECT_LANGUAGES: Python
+  COMMUNICATION_LANGUAGE: Deutsch
+  USER_INPUT_LANGUAGE: Deutsch
+  DOCS_LANGUAGE: Englisch
+  INTERNAL_DOCS_LANGUAGE: Deutsch
+  CODE_LANGUAGE: Englisch
+  GIT_PLATFORM: GitHub
+  GIT_REMOTE_URL: https://github.com/Popoboxxo/ha-entity-o-mat
+  GIT_MAIN_BRANCH: main
+  TEST_COMMAND: pytest
+  TEST_COMMANDS: |-
+    pytest tests/
+    # E2E gegen geteilte HA-Testinstanz (Repo-agnostisch): /home/hermes/ha-test/README.md
+    # Etikette: nur eigene Domain syncen, unique_ids stabil halten, keine Tokens committen.
+  PROJECT_CONTEXT: |-
+    HACS-Integration im Standard-Layout custom_components/entity_o_mat/. Konzept:
+    docs/architekturkonzept.md (fünf Säulen: Time Machine, Splicing, Sanitization,
+    Forensik, Entity-Simulator). Phase 1 ist eine reine Backend-Engine mit HA-Actions
+    und dry_run=true als Default; keine Entitäts-Plattformen im MVP.
+    Persistenz: Index in .storage/entity_o_mat/, Snapshot-Blobs unter
+    entity_o_mat/snapshots/ (deterministisch gepackt, SHA256-Manifest).
+    Alle Recorder-DB-Zugriffe laufen über async_add_executor_job(); keine direkte
+    SQL-Arbeit im Event Loop. Jede Mutation ist journalisiert und rückbar.
+    Geteilte HA-Testinstanz: /home/hermes/ha-test — nur eigene Domain syncen,
+    unique_ids NIE ändern, Tokens aus .ha-state/ niemals committen.
+  ARCHITECTURE: |-
+    custom_components/entity_o_mat/
+      __init__.py       # Setup/Unload, Domain-Services, Entry-Registry
+      const.py          # DOMAIN, Service-Keys, Konstanten
+      config_flow.py    # Single Entry, VERSION=1
+      strings.json      # Master für Übersetzungen
+      translations/en.json
+      services.yaml     # Service-Beschreibung für die UI
+      # Folgende Module gemäß Roadmap:
+      # engine.py, snapshot.py, recorder_adapter.py, simulator.py, ws_api.py, panel.py
+    tests/              # HA-freie Unit-Tests (Fake-Package in conftest.py)
+  CODE_CONVENTIONS: |-
+    - from __future__ import annotations + vollständige Type-Hints
+    - Domain snake_case ohne Bindestriche (entity_o_mat)
+    - iot_class NUR in manifest.json, nie in hacs.json
+    - Services mit voluptuous-Schema; mutierende Actions haben dry_run (Default True)
+    - Kein Recorder-DB-Zugriff außerhalb async_add_executor_job()
+    - unique_id stabil; simulierte Entitäten im Namespace sim_<szenario>_<n>
+    - translations/strings.json als Master, de/en synchron halten
+    - VERSION im ConfigFlow NIE ohne async_migrate_entry() erhöhen
+  EXTRA_DONTS: |-
+    - Git-Tag ohne echtes GitHub-Release reicht NICHT für HACS-Updates
+    - manifest.version und Tag MÜSSEN synchron sein (release-check.yml prüft das)
+    - Nie unique_id nachträglich ändern (verwaiste Entities)
+    - Nie iot_class in hacs.json setzen
+    - Keine Telemetrie, keine undokumentierten Cloud-Calls
+    - Keine Geheimnisse in Diagnostics oder Snapshots
+    - CI ab Tag 1: hacs/action + home-assistant/actions/hassfest (validate.yml)
+    - Release-Dreiklang: Commit + Tag vX.Y.Z + echtes GitHub Release
+    - Round-Trip-Invariante I4 ist Pflicht-Test vor jedem Release
+  AGENT_META_REPO: Popoboxxo/agent-meta
+
+rules-preset: default
+speech-mode: full
+tier-preset: Normal
+se-focus: false
+model-inherit-main-chat:
+  Claude: true
+  Gemini: true
+  Opencode: true
+max-parallel-agents: 2
+conventions-preset: default
+debug-mode: false
+allow-committed-secrets: false
+
+gitignore:
+  generated: true
+  settings: true
+  custom_entries:
+  - .claude/
+  - .gemini/
+  - .opencode/
+  - AGENTS.md
+  - opencode.json
+  - CLAUDE.md

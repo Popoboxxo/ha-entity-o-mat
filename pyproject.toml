@@ -1,0 +1,29 @@
+# Project metadata for tooling only.
+#
+# This file intentionally contains NO packaging metadata (no [build-system],
+# no [project]) — the Home Assistant integration ships as-is via HACS, not as
+# a distributable Python package. Its sole purpose is to configure ruff.
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+# Git submodules are separate repositories with their own lifecycle and are
+# never linted from the parent repo. Markdown is excluded because ruff renders
+# and rewrites fenced Python blocks inside it.
+extend-exclude = [".agent-meta", "external", "docs", "*.md"]
+
+[tool.ruff.lint]
+select = [
+    "E",  # pycodestyle errors
+    "W",  # pycodestyle warnings
+    "F",  # pyflakes
+    "I",  # isort (import sorting)
+    "UP", # pyupgrade
+    "B",  # flake8-bugbear
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

@@ -1,0 +1,25 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "HA Entity-O-Mat",
+        "description": "Set up the Entity Toolbox. It operates on existing entities and their recorder history."
+      }
+    },
+    "abort": {
+      "already_configured": "Entity-O-Mat is already configured."
+    }
+  },
+  "services": {
+    "ping": {
+      "name": "Ping",
+      "description": "Liveness check for the Entity-O-Mat engine.",
+      "fields": {
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Log only, no state change."
+        }
+      }
+    }
+  }
+}

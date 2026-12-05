@@ -1,0 +1,10 @@
+ping:
+  name: Ping
+  description: Liveness check for the Entity-O-Mat engine.
+  fields:
+    dry_run:
+      name: Dry run
+      description: Log only, no state change.
+      default: true
+      selector:
+        boolean:

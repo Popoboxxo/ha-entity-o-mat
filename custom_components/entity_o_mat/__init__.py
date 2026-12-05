@@ -1,0 +1,60 @@
+"""HA Entity-O-Mat — integration setup.
+
+The Entity-O-Mat is a toolbox for analysing, backing up, cloning, migrating and
+simulating Home Assistant entities including their recorder history.  This
+scaffold wires up the config entry and the service layer; the domain engine is
+added in the phases described in ``docs/architekturkonzept.md``.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import voluptuous as vol
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, ServiceCall
+
+from .const import DOMAIN, SERVICE_PING
+
+_LOGGER = logging.getLogger(__name__)
+
+# No entity platforms yet — the first phase is a pure backend/service engine.
+PLATFORMS: list[str] = []
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Register domain-wide services (called once by Home Assistant)."""
+    _register_services(hass)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up a single Entity-O-Mat config entry."""
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {}
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a config entry."""
+    hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    return True
+
+
+def _register_services(hass: HomeAssistant) -> None:
+    """Register public services (idempotent across reloads)."""
+    if hass.services.has_service(DOMAIN, SERVICE_PING):
+        return
+
+    async def ping(call: ServiceCall) -> None:
+        """Liveness check for the toolbox engine."""
+        if call.data.get("dry_run", True):
+            _LOGGER.debug("Entity-O-Mat ping (dry run)")
+        else:
+            _LOGGER.info("Entity-O-Mat ping")
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PING,
+        schema=vol.Schema({vol.Optional("dry_run", default=True): bool}),
+        service_func=ping,
+    )
